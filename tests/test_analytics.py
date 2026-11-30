@@ -25,6 +25,11 @@ from src.citymove.analytics import (
     generate_console_report,
     PRIMARY_COLOR,
     SERIES_COLORS,
+    NetworkFrames,
+    add_hour,
+    trips_by_route_hour,
+    trips_by_weekday_hour,
+    headways,
 )
 
 
@@ -288,6 +293,117 @@ class TestCharts(unittest.TestCase):
             plot_headway_histogram([])
         with self.assertRaises(ValueError):
             plot_busiest_stops([])
+
+
+
+
+class TestSprint2AnalyticsPipeline(unittest.TestCase):
+    """Тести аналітичного конвеєра на базі Pandas (Спринт 2, Тиждень 5)."""
+
+    def setUp(self):
+        """Створення тестової мережі із заданими рейсами та розкладом."""
+        self.net = Network()
+        self.s1 = Stop("s1", "Центральна", 50.45, 30.52)
+        self.s2 = Stop("s2", "Політехнічна", 50.45, 30.46)
+        self.s3 = Stop("s3", "Шулявська", 50.45, 30.43)
+        self.net.add_node(self.s1)
+        self.net.add_node(self.s2)
+        self.net.add_node(self.s3)
+
+        self.r1 = Route("r1", "1", Bus(), ["s1", "s2", "s3"])
+        self.net.add_route(self.r1)
+
+        # Рейс 1: 08:00 (480 хв)
+        self.t1 = Trip("t1", self.r1, 480, "weekday", [
+            ("s1", 480, 480), ("s2", 490, 492), ("s3", 505, 505)
+        ])
+        # Рейс 2: 08:20 (500 хв)
+        self.t2 = Trip("t2", self.r1, 500, "weekday", [
+            ("s1", 500, 500), ("s2", 510, 512), ("s3", 525, 525)
+        ])
+        # Рейс 3: 09:00 (540 хв)
+        self.t3 = Trip("t3", self.r1, 540, "weekend", [
+            ("s1", 540, 540), ("s2", 550, 552), ("s3", 565, 565)
+        ])
+
+        self.net.add_trip(self.t1)
+        self.net.add_trip(self.t2)
+        self.net.add_trip(self.t3)
+
+        # Додаємо підтримку calendar: будні (0..4), вихідні (5, 6)
+        self.net.calendar = {
+            "weekday": {0, 1, 2, 3, 4},
+            "weekend": {5, 6}
+        }
+
+    def test_network_frames_adapter(self):
+        """Адаптер NetworkFrames коректно створює 4 узгоджені DataFrame-и."""
+        frames = NetworkFrames(self.net)
+        self.assertEqual(len(frames.trips), 3)
+        self.assertEqual(len(frames.stop_times), 9)
+        self.assertEqual(len(frames.stops), 3)
+        self.assertIn("trip_id", frames.trips.columns)
+        self.assertIn("service_id", frames.trips.columns)
+        self.assertIn("start_min", frames.trips.columns)
+        self.assertIn("seq", frames.stop_times.columns)
+
+    def test_add_hour_helper(self):
+        """Функція add_hour коректно виділяє годину доби, враховуючи рейси після опівночі."""
+        import pandas as pd
+        df = pd.DataFrame({"start_min": [480, 500, 1470]})  # 08:00, 08:20, 24:30 (00:30)
+        res = add_hour(df, "start_min")
+        self.assertEqual(res["hour"].tolist(), [8, 8, 0])
+
+    def test_trips_by_route_hour_aggregation(self):
+        """Зведена таблиця 'маршрут x година': сума рейсів сходиться з повною кількістю."""
+        frames = NetworkFrames(self.net)
+        piv = trips_by_route_hour(frames)
+        self.assertFalse(piv.empty)
+        # Усього 3 рейси
+        self.assertEqual(piv.values.sum(), 3)
+        # О 8-й годині — 2 рейси, о 9-й годині — 1 рейс
+        self.assertEqual(piv.loc[("Автобус", "1"), 8], 2)
+        self.assertEqual(piv.loc[("Автобус", "1"), 9], 1)
+
+    def test_trips_by_weekday_hour_aggregation(self):
+        """Зведена таблиця 'день тижня x година': коректне розділення на будні й вихідні."""
+        frames = NetworkFrames(self.net)
+        piv = trips_by_weekday_hour(frames)
+        self.assertFalse(piv.empty)
+        # Понеділок (0) — 2 рейси о 8:00
+        self.assertEqual(piv.loc[0, 8], 2)
+        # Субота (5) — 1 рейс о 9:00
+        self.assertEqual(piv.loc[5, 9], 1)
+
+    def test_headways_pipeline(self):
+        """Розрахунок інтервалів між рейсами через pandas groupby + diff."""
+        frames = NetworkFrames(self.net)
+        # Інтервал між t1 (480) та t2 (500) = 20 хв
+        hw_all = headways(frames)
+        self.assertEqual(hw_all, [20, 40])
+
+        # Фільтр лише по буднях
+        hw_weekdays = headways(frames, service_ids={"weekday"})
+        self.assertEqual(hw_weekdays, [20])
+
+    def test_empty_network_edge_case(self):
+        """Межовий випадок: порожня мережа не викидає помилок і повертає порожні структури."""
+        empty_net = Network()
+        frames = NetworkFrames(empty_net)
+        self.assertTrue(frames.trips.empty)
+        self.assertTrue(frames.stop_times.empty)
+        self.assertTrue(frames.stops.empty)
+        self.assertTrue(trips_by_route_hour(frames).empty)
+        self.assertTrue(trips_by_weekday_hour(frames).empty)
+        self.assertEqual(headways(frames), [])
+
+    def test_departure_board_with_exact_stop_times(self):
+        """Табло відправлень показує фактичний час відправлення з проміжної зупинки."""
+        # Зупинка s2: t1 відправляється о 492 хв (08:12), t2 о 512 хв (08:32)
+        table = departure_board_table("s2", [self.t1, self.t2])
+        self.assertIn("08:12:00", table)
+        self.assertIn("08:32:00", table)
+        self.assertIn("s3", table)  # кінцева зупинка
 
 
 if __name__ == "__main__":
