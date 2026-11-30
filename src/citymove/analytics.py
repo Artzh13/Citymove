@@ -1,3 +1,4 @@
+import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from .domain import Stop, Trip, Route, StopNotFoundError, Bus, Network
@@ -30,27 +31,41 @@ def print_stop_info(stop: Stop, routes: list[str] = None) -> None:
 
 
 #===========================================================================================================================
-def departure_board_table(stop_name: str, trips: list) -> str:
-    """Генерує та повертає текстове табло відправлень для конкретної зупинки"""
+def departure_board_table(stop_query: str, trips: list) -> str:
+    """
+    Генерує та повертає текстове табло відправлень для конкретної зупинки (за stop_id або назвою).
+    Використовує фактичний час відправлення з конкретної зупинки (якщо наявний у stop_times).
+    """
     width = 78
     border = "=" * width
-    header = f" ТАБЛО ВІДПРАВЛЕНЬ: {stop_name.upper()} "
+    header = f" ТАБЛО ВІДПРАВЛЕНЬ: {stop_query.upper()} "
 
-    # чи існує передана зупинка у переданих маршрутах
+    def matches_stop(s: str) -> bool:
+        return s.lower() == stop_query.lower()
+
+    # чи існує передана зупинка у переданих маршрутах або рейсах
     stop_exists = any(
-        stop.lower() == stop_name.lower() 
-        for trip in trips 
-        for stop in trip.route.stops
+        any(matches_stop(s) for s in trip.route.stops) or
+        any(matches_stop(st[0]) for st in trip.stop_times)
+        for trip in trips
     )
 
     if not stop_exists:
-        raise StopNotFoundError(stop_name)
+        raise StopNotFoundError(stop_query)
 
-    # які маршрути проходять чнрез передану зупинку
-    filtered_trips = [
-        trip for trip in trips 
-        if any(stop.lower() == stop_name.lower() for stop in trip.route.stops)
-    ]
+    matching_trips = []
+    for trip in trips:
+        st_match = next((st for st in trip.stop_times if matches_stop(st[0])), None)
+        if st_match is not None:
+            dep_min = st_match[2]
+            dest = trip.stop_times[-1][0] if trip.stop_times else (trip.route.stops[-1] if trip.route.stops else "Невідомо")
+            matching_trips.append((dep_min, trip, dest))
+        elif any(matches_stop(s) for s in trip.route.stops):
+            dest = trip.route.stops[-1] if trip.route.stops else "Невідомо"
+            matching_trips.append((trip.start_time, trip, dest))
+
+    # Сортуємо за часом відправлення саме з цієї зупинки
+    matching_trips.sort(key=lambda item: item[0])
 
     lines = [
         border,
@@ -60,18 +75,17 @@ def departure_board_table(stop_name: str, trips: list) -> str:
         "-" * width
     ]
 
-    if not filtered_trips:
+    if not matching_trips:
         lines.append(f"| {'Рейсів на сьогодні більше немає':^{width - 4}} |")
     else:
-        for trip in filtered_trips:
-            hours = trip.start_time // 60
-            minutes = trip.start_time % 60
+        for dep_min, trip, dest_str in matching_trips:
+            hours = (dep_min // 60) % 24
+            minutes = dep_min % 60
             time_str = f"{hours:02d}:{minutes:02d}:00"
 
             route_str = trip.route.short_name
             type_str = trip.route.transport.name()
 
-            dest_str = trip.route.stops[-1] if trip.route.stops else "Невідомо"
             if len(dest_str) > 30:
                 dest_str = dest_str[:27] + "..."
 
@@ -290,3 +304,143 @@ def print_route_summary(route: Route, trips: list[Trip]) -> None:
     """Одразу виводить аналітичну картку маршруту в консоль."""
     print(route_summary_table(route, trips))
 
+
+
+#===========================================================================================================================
+# PANDAS-КОНВЕЄР ТА АДАПТЕР
+#===========================================================================================================================
+
+class NetworkFrames:
+    """
+    Адаптер (Adapter pattern): перетворює доменну модель Network на узгоджений набір DataFrame-ів Pandas.
+    Забезпечує високу швидкість обробки даних за допомогою векторизованих агрегацій.
+    """
+    def __init__(self, network: Network) -> None:
+        self.network = network
+
+        # 1. trips DataFrame
+        trip_rows = []
+        for t in network.trips.values():
+            trip_rows.append({
+                "trip_id": t.trip_id,
+                "route_id": t.route.route_id,
+                "route": t.route.short_name,
+                "transport": t.route.transport.name(),
+                "service_id": t.service_id,
+                "start_min": t.start_time,
+            })
+        self.trips = pd.DataFrame(trip_rows, columns=[
+            "trip_id", "route_id", "route", "transport", "service_id", "start_min"
+        ])
+
+        # 2. stop_times DataFrame
+        st_rows = []
+        for t in network.trips.values():
+            for seq, (stop_id, arr_min, dep_min) in enumerate(t.stop_times):
+                st_rows.append({
+                    "trip_id": t.trip_id,
+                    "seq": seq,
+                    "stop_id": stop_id,
+                    "arr_min": arr_min,
+                    "dep_min": dep_min,
+                })
+        self.stop_times = pd.DataFrame(st_rows, columns=[
+            "trip_id", "seq", "stop_id", "arr_min", "dep_min"
+        ])
+
+        # 3. stops DataFrame
+        stop_rows = []
+        for s in network.stops.values():
+            stop_rows.append({
+                "stop_id": s.stop_id,
+                "name": s.name,
+                "lat": s.lat,
+                "lon": s.lon,
+            })
+        self.stops = pd.DataFrame(stop_rows, columns=[
+            "stop_id", "name", "lat", "lon"
+        ])
+
+        # 4. calendar DataFrame: service_id, weekday (0..6)
+        cal_rows = []
+        calendar_obj = getattr(network, "calendar", None)
+        if calendar_obj is not None and hasattr(calendar_obj, "days"):
+            for s_id, days in calendar_obj.days.items():
+                for d in days:
+                    cal_rows.append({"service_id": s_id, "weekday": int(d)})
+        elif isinstance(calendar_obj, dict):
+            for s_id, days in calendar_obj.items():
+                for d in days:
+                    cal_rows.append({"service_id": s_id, "weekday": int(d)})
+        else:
+            unique_services = set(self.trips["service_id"]) if not self.trips.empty else set()
+            for s_id in unique_services:
+                for d in range(7):
+                    cal_rows.append({"service_id": s_id, "weekday": d})
+
+        self.calendar = pd.DataFrame(cal_rows, columns=["service_id", "weekday"])
+
+
+def add_hour(df: pd.DataFrame, col: str = "start_min") -> pd.DataFrame:
+    """Додає колонку 'hour' (година доби 0..23) з урахуванням рейсів після опівночі."""
+    if df.empty or col not in df.columns:
+        return df.assign(hour=pd.Series(dtype=int))
+    return df.assign(hour=(df[col] // 60) % 24)
+
+
+def trips_by_route_hour(frames: NetworkFrames) -> pd.DataFrame:
+    """Зведена таблиця (pivot_table) кількості рейсів за зрізом (transport, route) x hour."""
+    if frames.trips.empty:
+        return pd.DataFrame()
+    return (
+        frames.trips.pipe(add_hour)
+        .pivot_table(
+            index=["transport", "route"],
+            columns="hour",
+            values="trip_id",
+            aggfunc="count",
+            fill_value=0,
+            observed=False,
+        )
+    )
+
+
+def trips_by_weekday_hour(frames: NetworkFrames) -> pd.DataFrame:
+    """Зведена таблиця (pivot_table) кількості рейсів за зрізом weekday x hour."""
+    if frames.trips.empty or frames.calendar.empty:
+        return pd.DataFrame()
+    merged = frames.trips.merge(frames.calendar, on="service_id")
+    if merged.empty:
+        return pd.DataFrame()
+    return (
+        merged.pipe(add_hour)
+        .pivot_table(
+            index="weekday",
+            columns="hour",
+            values="trip_id",
+            aggfunc="count",
+            fill_value=0,
+            observed=False,
+        )
+    )
+
+
+def headways(frames: NetworkFrames, service_ids: set[str] | None = None, max_gap: int = 120) -> list[int]:
+    """Розраховує інтервали руху (хв) між сусідніми рейсами одного маршруту через pandas groupby + diff."""
+    if frames.trips.empty or frames.stop_times.empty:
+        return []
+
+    first_stops = frames.stop_times[frames.stop_times["seq"] == 0][["trip_id", "stop_id"]]
+    merged = frames.trips.merge(first_stops, on="trip_id")
+
+    if service_ids is not None:
+        merged = merged[merged["service_id"].isin(service_ids)]
+
+    if merged.empty:
+        return []
+
+    sorted_df = merged.sort_values(["route_id", "stop_id", "start_min"])
+    diffs = sorted_df.groupby(["route_id", "stop_id"])["start_min"].diff()
+
+    valid_gaps = diffs[(diffs > 0) & (diffs <= max_gap)].dropna().astype(int).tolist()
+    return valid_gaps
