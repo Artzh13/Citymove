@@ -3,6 +3,12 @@ import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from .domain import Stop, Trip, Route, StopNotFoundError, Bus, Network
 
+import heapq
+from abc import ABC, abstractmethod
+import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
+from .core import INF, build_graph
+
 #===========================================================================================================================
 def stop_info_table(stop: Stop, routes: list[str] = None) -> str:
     """Генерує та повертає текстову картку зупинки"""
@@ -444,3 +450,247 @@ def headways(frames: NetworkFrames, service_ids: set[str] | None = None, max_gap
 
     valid_gaps = diffs[(diffs > 0) & (diffs <= max_gap)].dropna().astype(int).tolist()
     return valid_gaps
+
+
+#===========================================================================================================================
+#===========================================================================================================================
+class BaseChart(ABC):
+    """
+    Абстрактний базовий клас для побудови графіків у єдиному стилі.
+    Реалізує патерн Template Method через метод build().
+    """
+    title: str = ""
+    xlabel: str = ""
+    ylabel: str = ""
+    def build(self) -> Figure:
+        """Шаблонний метод: фіксує порядок кроків побудови будь-якого графіка."""
+        self._validate()
+        data = self._prepare_data()
+        fig, ax = new_axes(self.title, self.xlabel, self.ylabel)
+        self._draw(fig, ax, data)
+        self._finalize(fig, ax, data)
+        return fig
+    @abstractmethod
+    def _validate(self) -> None:
+        """Перевіряє вхідні параметри та наявність даних."""
+    @abstractmethod
+    def _prepare_data(self) -> pd.DataFrame:
+        """Готує DataFrame для відмальовки."""
+    @abstractmethod
+    def _draw(self, fig: Figure, ax, data: pd.DataFrame) -> None:
+        """Малює графік на переданих осях ax."""
+    def _finalize(self, fig: Figure, ax, data: pd.DataFrame) -> None:
+        """Спільне фінальне оформлення (може бути перевизначене в підкласах)."""
+        fig.tight_layout()
+
+#===========================================================================================================================
+def _format_minutes_hhmm(minutes: float, _pos: int = 0) -> str:
+    """Форматує хвилини від опівночі у вигляд ГГ:ХХ для підписів осі часу."""
+    total = int(round(minutes))
+    hours = (total // 60) % 24
+    mins = total % 60
+    return f"{hours:02d}:{mins:02d}"
+
+#===========================================================================================================================
+class TimeSpaceChart(BaseChart):
+    """
+    Графік 3: Часово-просторова діаграма руху транспорту маршрутом.
+    Вісь X — час доби, вісь Y — послідовні зупинки маршруту, лінії — окремі рейси.
+    """
+    def __init__(self, frames: NetworkFrames, route_id: str, service_ids: set[str] | None = None, max_trips: int = 30,) -> None:
+        self.frames = frames
+        self.route_id = route_id
+        self.service_ids = service_ids
+        self.max_trips = max_trips
+        self.title = f"Часово-просторова діаграма маршруту {route_id}"
+        self.xlabel = "Час доби"
+        self.ylabel = "Зупинка маршруту"
+
+    def _validate(self) -> None:
+        if self.frames.trips.empty or self.frames.stop_times.empty:
+            raise ValueError("Немає даних про рейси для побудови часово-просторової діаграми.")
+        if self.route_id not in set(self.frames.trips["route_id"]):
+            raise ValueError(f"Маршрут '{self.route_id}' не знайдено в мережі.")
+        
+    def _prepare_data(self) -> pd.DataFrame:
+        trips_df = self.frames.trips[self.frames.trips["route_id"] == self.route_id]
+        if self.service_ids is not None:
+            trips_df = trips_df[trips_df["service_id"].isin(self.service_ids)]
+        if trips_df.empty:
+            raise ValueError(f"Для маршруту '{self.route_id}' немає рейсів за вказаним фільтром.")
+        # Виділяємо домінуючий напрямок (за першою зупинкою рейсу), щоб прямі й зворотні рейси не накладалися
+        first_stops = self.frames.stop_times[self.frames.stop_times["seq"] == 0][["trip_id", "stop_id"]]
+        trips_dir = trips_df.merge(first_stops, on="trip_id")
+        if not trips_dir.empty:
+            main_origin = trips_dir["stop_id"].mode().iloc[0]
+            trips_df = trips_dir[trips_dir["stop_id"] == main_origin].drop(columns=["stop_id"])
+        # Сортуємо рейси за часом старту та обмежуємо кількість для читабельності
+        trips_df = trips_df.sort_values("start_min").head(self.max_trips)
+        # Оновлюємо заголовок реальною короткою назвою маршруту
+        route_label = trips_df["route"].iloc[0]
+        self.title = f"Часово-просторова діаграма: маршрут {route_label}"
+        merged = (
+            trips_df[["trip_id", "start_min"]]
+            .merge(self.frames.stop_times, on="trip_id")
+            .merge(self.frames.stops[["stop_id", "name"]], on="stop_id", how="left")
+        )
+        merged["name"] = merged["name"].fillna(merged["stop_id"])
+        return merged.sort_values(["start_min", "trip_id", "seq"])
+    
+    def _draw(self, fig: Figure, ax, data: pd.DataFrame) -> None:
+        # Кожен рейс малюємо окремою лінією; кольори циклічно з SERIES_COLORS
+        for i, (_, trip_df) in enumerate(data.groupby("trip_id", sort=False)):
+            color = SERIES_COLORS[i % len(SERIES_COLORS)]
+            ax.plot(
+                trip_df["dep_min"],
+                trip_df["seq"],
+                marker="o",
+                markersize=3,
+                linewidth=1.6,
+                color=color,
+                alpha=0.85,
+            )
+
+    def _finalize(self, fig: Figure, ax, data: pd.DataFrame) -> None:
+        # Форматуємо вісь X як ГГ:ХХ
+        ax.xaxis.set_major_formatter(FuncFormatter(_format_minutes_hhmm))
+        # Підписуємо вісь Y назвами зупинок (якщо їх забагато — проріджуємо крок)
+        stops_seq = data[["seq", "name"]].drop_duplicates("seq").sort_values("seq")
+        step = max(1, len(stops_seq) // 15)
+        ticks_df = stops_seq.iloc[::step]
+        ax.set_yticks(ticks_df["seq"])
+        ax.set_yticklabels(ticks_df["name"])
+        fig.tight_layout()
+
+#===========================================================================================================================
+def plot_time_space_diagram(frames: NetworkFrames, route_id: str, service_ids: set[str] | None = None, max_trips: int = 30,) -> Figure:
+    """Графік 3: будує часово-просторову діаграму руху транспорту маршрутом."""
+    return TimeSpaceChart(frames, route_id, service_ids=service_ids, max_trips=max_trips).build()
+
+#===========================================================================================================================
+def travel_times_from_center(network: Network, center_stop_id: str, time_0: float = 480.0, penalty: float = 5.0,) -> pd.DataFrame:
+    """
+    Одним запуском Дейкстри обчислює мінімальний час доїзду (у хв) від center_stop_id
+    до всіх інших зупинок мережі, починаючи з моменту часу time_0.
+    Повертає DataFrame з колонками: stop_id, name, lat, lon, travel_min.
+    """
+    if penalty < 0:
+        raise ValueError("Штраф за пересадку не може бути від'ємним.")
+    stop_to_idx, M, graph = build_graph(network)
+    if center_stop_id not in stop_to_idx:
+        raise StopNotFoundError(center_stop_id)
+    st = stop_to_idx[center_stop_id]
+    # best[(stop_idx, trip_idx)] = мінімальна узагальнена вартість досягнення стану
+    best: dict[tuple[int, int], float] = {(st, M): time_0}
+    # min_arrival[stop_idx] = найранніший фактичний час прибуття на зупинку
+    min_arrival: dict[int, float] = {st: time_0}
+    queue: list[tuple[float, float, int, int]] = [(time_0, time_0, st, M)]
+    while queue:
+        cost, now, stop, trip = heapq.heappop(queue)
+        if cost > best.get((stop, trip), INF):
+            continue
+        for dep_time, travel_time, trip_idx, nxt in graph[stop]:
+            if dep_time < now or travel_time < 0:
+                continue
+            arrive = dep_time + travel_time
+            is_transfer = trip != M and trip_idx != trip
+            new_cost = cost + (arrive - now) + (penalty if is_transfer else 0.0)
+            state = (nxt, trip_idx)
+            if new_cost < best.get(state, INF):
+                best[state] = new_cost
+                if arrive < min_arrival.get(nxt, INF):
+                    min_arrival[nxt] = arrive
+                heapq.heappush(queue, (new_cost, arrive, nxt, trip_idx))
+    idx_to_stop = list(stop_to_idx)
+    rows = []
+    for idx, sid in enumerate(idx_to_stop):
+        stop_obj = network.stops[sid]
+        arr = min_arrival.get(idx)
+        rows.append({
+            "stop_id": sid,
+            "name": stop_obj.name,
+            "lat": stop_obj.lat,
+            "lon": stop_obj.lon,
+            "travel_min": (arr - time_0) if arr is not None else float("nan"),
+        })
+    return pd.DataFrame(rows, columns=["stop_id", "name", "lat", "lon", "travel_min"])
+
+#===========================================================================================================================
+class TravelTimeHeatmapChart(BaseChart):
+    """
+    Графік 4: Геопросторова теплокарта (Heatmap) часу доїзду від центру міста.
+    """
+    def __init__(self, frames: NetworkFrames, center_stop_id: str,time_0: float = 480.0,penalty: float = 5.0,) -> None:
+        self.frames = frames
+        self.center_stop_id = center_stop_id
+        self.time_0 = time_0
+        self.penalty = penalty
+        self.title = f"Теплокарта часу доїзду від зупинки ({_format_minutes_hhmm(time_0)})"
+        self.xlabel = "Довгота (lon)"
+        self.ylabel = "Широта (lat)"
+
+    def _validate(self) -> None:
+        if self.frames.stops.empty:
+            raise ValueError("У мережі немає зупинок для побудови теплокарти.")
+        if self.center_stop_id not in self.frames.network.stops:
+            raise StopNotFoundError(self.center_stop_id)
+        
+    def _prepare_data(self) -> pd.DataFrame:
+        df = travel_times_from_center(self.frames.network,self.center_stop_id,time_0=self.time_0,penalty=self.penalty,)
+        center_name = self.frames.network.stops[self.center_stop_id].name
+        self.title = f"Теплокарта часу доїзду від «{center_name}» (старт {_format_minutes_hhmm(self.time_0)})"
+        return df
+    
+    def _draw(self, fig: Figure, ax, data: pd.DataFrame) -> None:
+        unreachable = data[data["travel_min"].isna()]
+        reachable = data[data["travel_min"].notna()]
+        if reachable.empty:
+            raise ValueError("Немає жодної досяжної зупинки для побудови теплокарти.")
+        # Недосяжні зупинки показуємо нейтральним сірим тлом
+        if not unreachable.empty:
+            ax.scatter(
+                unreachable["lon"],
+                unreachable["lat"],
+                color="#d8d6d0",
+                s=18,
+                alpha=0.6,
+                label="Недосяжні зупинки",
+            )
+        # Досяжні зупинки забарвлюємо відповідно до часу доїзду
+        point_size = 22 if len(reachable) > 200 else 90
+        sc = ax.scatter(
+            reachable["lon"],
+            reachable["lat"],
+            c=reachable["travel_min"],
+            cmap="YlOrRd",
+            s=point_size,
+            alpha=0.85,
+            edgecolors="none",
+        )
+        cbar = fig.colorbar(sc, ax=ax)
+        cbar.set_label("Час доїзду, хв", color=TEXT_COLOR)
+        # Виділяємо центральну зупинку зірочкою
+        center_row = data[data["stop_id"] == self.center_stop_id].iloc[0]
+        ax.scatter(
+            [center_row["lon"]],
+            [center_row["lat"]],
+            marker="*",
+            s=220,
+            color=PRIMARY_COLOR,
+            edgecolors="#ffffff",
+            linewidth=1.2,
+            zorder=5,
+            label=f"Старт: {center_row['name']}",
+        )
+    def _finalize(self, fig: Figure, ax, data: pd.DataFrame) -> None:
+        add_legend(ax)
+        fig.tight_layout()
+
+#===========================================================================================================================
+def plot_travel_time_heatmap(frames: NetworkFrames, center_stop_id: str, time_0: float = 480.0, penalty: float = 5.0,) -> Figure:
+    """Графік 4: будує теплокарту часу доїзду від заданої центральної зупинки."""
+    return TravelTimeHeatmapChart(frames, center_stop_id, time_0=time_0, penalty=penalty).build()
+
+#===========================================================================================================================
+
+#===========================================================================================================================

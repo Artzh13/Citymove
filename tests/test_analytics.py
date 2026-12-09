@@ -30,6 +30,13 @@ from src.citymove.analytics import (
     trips_by_route_hour,
     trips_by_weekday_hour,
     headways,
+
+    BaseChart,
+    TimeSpaceChart,
+    TravelTimeHeatmapChart,
+    plot_time_space_diagram,
+    plot_travel_time_heatmap,
+    travel_times_from_center,
 )
 
 
@@ -405,6 +412,63 @@ class TestSprint2AnalyticsPipeline(unittest.TestCase):
         self.assertIn("08:32:00", table)
         self.assertIn("s3", table)  # кінцева зупинка
 
+
+class TestSprint2ChartsWeek6(unittest.TestCase):
+    """Тести графіків часово-просторової діаграми і теплокарти, ф також патерну Template Method."""
+
+    def setUp(self):
+        self.net = Network()
+        self.s1 = Stop("s1", "Центр", 50.450, 30.520)
+        self.s2 = Stop("s2", "Університет", 50.445, 30.505)
+        self.s3 = Stop("s3", "Вокзал", 50.440, 30.490)
+        self.s_iso = Stop("s_iso", "Околиця", 50.480, 30.600)
+        for s in (self.s1, self.s2, self.s3, self.s_iso):
+            self.net.add_node(s)
+
+        self.r1 = Route("r1", "18", Bus(), ["s1", "s2", "s3"])
+        self.net.add_route(self.r1)
+
+        self.t1 = Trip("t1", self.r1, 480, "weekday", [
+            ("s1", 480, 480), ("s2", 490, 491), ("s3", 505, 505)
+        ])
+        self.t2 = Trip("t2", self.r1, 500, "weekday", [
+            ("s1", 500, 500), ("s2", 510, 511), ("s3", 525, 525)
+        ])
+        self.net.add_trip(self.t1)
+        self.net.add_trip(self.t2)
+        self.frames = NetworkFrames(self.net)
+
+    def test_time_space_diagram_lines_and_style(self):
+        """Графік 3 малює по одній лінії на кожен рейс у єдиному стилі CityMove."""
+        fig = plot_time_space_diagram(self.frames, "r1")
+        ax = fig.axes[0]
+        self.assertEqual(len(ax.lines), 2)
+        self.assertTrue(ax.get_title(loc="left"))
+
+    def test_time_space_diagram_invalid_route_raises(self):
+        """Межовий випадок: неіснуючий route_id викликає ValueError."""
+        with self.assertRaises(ValueError):
+            plot_time_space_diagram(self.frames, "unknown_route")
+
+    def test_travel_times_from_center_values(self):
+        """Перевірка часу доїзду: s1=0, s2=10, s3=25, s_iso=NaN."""
+        df = travel_times_from_center(self.net, "s1", time_0=480.0).set_index("stop_id")
+        self.assertEqual(df.loc["s1", "travel_min"], 0.0)
+        self.assertEqual(df.loc["s2", "travel_min"], 10.0)
+        self.assertEqual(df.loc["s3", "travel_min"], 25.0)
+        self.assertTrue(df["travel_min"].isna().loc["s_iso"])
+
+    def test_travel_time_heatmap_builds_and_has_colorbar(self):
+        """Графік 4 будує фігуру з основними осями та шкалою colorbar."""
+        fig = plot_travel_time_heatmap(self.frames, "s1", time_0=480.0)
+        # 2 осі: основна карта + вісь colorbar
+        self.assertEqual(len(fig.axes), 2)
+        self.assertTrue(fig.axes[0].get_title(loc="left"))
+
+    def test_travel_time_heatmap_unknown_stop_raises(self):
+        """Межовий випадок: неіснуюча центральна зупинка викликає StopNotFoundError."""
+        with self.assertRaises(StopNotFoundError):
+            plot_travel_time_heatmap(self.frames, "nonexistent_stop")
 
 if __name__ == "__main__":
     unittest.main()
