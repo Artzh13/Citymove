@@ -694,3 +694,101 @@ def plot_travel_time_heatmap(frames: NetworkFrames, center_stop_id: str, time_0:
 #===========================================================================================================================
 
 #===========================================================================================================================
+
+def compare_service_scenarios(
+    frames: NetworkFrames,
+    weekday_services: set[str],
+    weekend_services: set[str],
+) -> pd.DataFrame:
+    """
+    Порівнює буденний та вихідний сценарії роботи мережі за ключовими метриками.
+
+    :param frames: адаптер NetworkFrames із таблицями мережі
+    :param weekday_services: множина service_id для буденного дня
+    :param weekend_services: множина service_id для вихідного дня
+    :return: DataFrame із показниками для кожного сценарію
+    """
+    scenarios = [
+        ("Буденний день", weekday_services),
+        ("Вихідний день", weekend_services),
+    ]
+    rows = []
+    for label, sids in scenarios:
+        if frames.trips.empty:
+            sub = frames.trips
+        else:
+            sub = frames.trips[frames.trips["service_id"].isin(sids)]
+
+        hw = headways(frames, service_ids=sids)
+        if not sub.empty:
+            by_hour = sub.pipe(add_hour).groupby("hour")["trip_id"].count()
+            peak_hour = int(by_hour.idxmax())
+            peak_trips = int(by_hour.max())
+        else:
+            peak_hour = 0
+            peak_trips = 0
+
+        avg_hw = round(sum(hw) / len(hw), 1) if hw else float("nan")
+        med_hw = round(float(pd.Series(hw).median()), 1) if hw else float("nan")
+
+        rows.append({
+            "Сценарій": label,
+            "Рейсів": int(len(sub)),
+            "Маршрутів": int(sub["route_id"].nunique()) if not sub.empty else 0,
+            "Середній інтервал (хв)": avg_hw,
+            "Медіанний інтервал (хв)": med_hw,
+            "Пікова година": f"{peak_hour:02d}:00",
+            "Рейсів у пік": peak_trips,
+        })
+
+    return pd.DataFrame(rows)
+
+
+def plot_scenario_hourly_comparison(
+    frames: NetworkFrames,
+    weekday_services: set[str],
+    weekend_services: set[str],
+) -> Figure:
+    """
+    Будує порівняльний графік кількості відправлень за годинами доби (будні vs вихідні).
+
+    :param frames: адаптер NetworkFrames із таблицями мережі
+    :param weekday_services: множина service_id для буденного дня
+    :param weekend_services: множина service_id для вихідного дня
+    :return: об'єкт Figure у стилі CityMove
+    :raises ValueError: якщо для обох сценаріїв немає жодного рейсу
+    """
+    if frames.trips.empty:
+        raise ValueError("Немає даних про рейси для порівняння сценаріїв.")
+
+    wd = frames.trips[frames.trips["service_id"].isin(weekday_services)]
+    we = frames.trips[frames.trips["service_id"].isin(weekend_services)]
+    if wd.empty and we.empty:
+        raise ValueError("Жоден зі сценаріїв не містить рейсів.")
+
+    hours = list(range(24))
+    wd_counts = (
+        wd.pipe(add_hour).groupby("hour")["trip_id"].count().reindex(hours, fill_value=0)
+    )
+    we_counts = (
+        we.pipe(add_hour).groupby("hour")["trip_id"].count().reindex(hours, fill_value=0)
+    )
+
+    fig, ax = new_axes(
+        "Погодинна інтенсивність руху: будні vs вихідні",
+        "Година доби",
+        "Кількість відправлень",
+    )
+    ax.plot(
+        hours, wd_counts.values, marker="o", linewidth=2.2,
+        color=SERIES_COLORS[0], label="Буденний день",
+    )
+    ax.plot(
+        hours, we_counts.values, marker="s", linewidth=2.2,
+        color=SERIES_COLORS[1], label="Вихідний день",
+    )
+    ax.set_xticks(hours[::2])
+    ax.set_xticklabels([f"{h:02d}:00" for h in hours[::2]])
+    add_legend(ax)
+    fig.tight_layout()
+    return fig
