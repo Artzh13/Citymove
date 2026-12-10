@@ -1,8 +1,8 @@
 import tkinter as tk
 import unittest
 
-from src.citymove.domain import Bus, Network, Route, Stop, Tram
-from src.citymove.ui import MainWindow, NetworkCanvas
+from src.citymove.domain import Bus, Network, Route, Stop, Tram, Trip
+from src.citymove.ui import JOURNEY_COLOR, MainWindow, NetworkCanvas
 
 
 class TestNetworkCanvas(unittest.TestCase):
@@ -160,6 +160,98 @@ class TestNetworkCanvas(unittest.TestCase):
             self.assertIsNotNone(app.canvas)
             self.assertEqual(len(app.canvas.find_withtag("stop")), 3)
             self.assertIn("Зупинок: 3", app.status.cget("text"))
+        finally:
+            app.destroy()
+
+    def _build_routable_network(self) -> Network:
+        net = Network()
+        for sid, name, lat, lon in [
+            ("s1", "Старт", 50.45, 30.50),
+            ("s2", "Пересадка", 50.46, 30.52),
+            ("s3", "Фініш", 50.47, 30.54),
+            ("s4", "Ізольована", 50.48, 30.55),
+        ]:
+            net.add_node(Stop(sid, name, lat, lon))
+        r1 = Route("r1", "10", Bus(), ["s1", "s2"])
+        r2 = Route("r2", "3", Tram(), ["s2", "s3"])
+        net.add_route(r1)
+        net.add_route(r2)
+        net.add_trip(Trip("t1", r1, 480, "w", [("s1", 480, 480), ("s2", 490, 490)]))
+        net.add_trip(Trip("t2", r2, 495, "w", [("s2", 495, 495), ("s3", 505, 505)]))
+        return net
+
+    def test_pair_selection_highlights_shortest_path(self) -> None:
+        """Вибір пари зупинок запускає Дейкстру та підсвічує найкоротший шлях на полотні."""
+        net = self._build_routable_network()
+        canvas = NetworkCanvas(self.root, network=net, width=600, height=400)
+
+        self.assertIsNone(canvas.select_stop("s1"))
+        self.assertEqual(canvas.origin_stop_id, "s1")
+        self.assertIsNone(canvas.destination_stop_id)
+
+        journey = canvas.select_stop("s3")
+        self.assertIsNotNone(journey)
+        self.assertEqual(canvas.destination_stop_id, "s3")
+        self.assertEqual(journey.arrival, 505.0)
+        self.assertEqual(journey.transfers, 1)
+
+        leg_items = canvas.find_withtag("journey_leg")
+        self.assertEqual(len(leg_items), 2)
+        self.assertEqual(canvas.itemcget(leg_items[0], "fill"), JOURNEY_COLOR)
+
+    def test_third_click_resets_and_clear_route(self) -> None:
+        """Третій клік починає новий вибір, а clear_route скидає шлях."""
+        net = self._build_routable_network()
+        canvas = NetworkCanvas(self.root, network=net, width=600, height=400)
+
+        canvas.select_stop("s1")
+        canvas.select_stop("s3")
+        self.assertEqual(len(canvas.find_withtag("journey_leg")), 2)
+
+        canvas.select_stop("s2")
+        self.assertEqual(canvas.origin_stop_id, "s2")
+        self.assertIsNone(canvas.destination_stop_id)
+        self.assertIsNone(canvas.current_journey)
+        self.assertEqual(len(canvas.find_withtag("journey_leg")), 0)
+
+        canvas.select_stop("s3")
+        canvas.clear_route()
+        self.assertIsNone(canvas.origin_stop_id)
+        self.assertIsNone(canvas.destination_stop_id)
+        self.assertEqual(len(canvas.find_withtag("journey_leg")), 0)
+
+    def test_unreachable_pair_sets_route_error(self) -> None:
+        """Межовий випадок: недосяжна зупинка виставляє route_error без падіння GUI."""
+        net = self._build_routable_network()
+        app = MainWindow(network=net)
+        app.withdraw()
+        try:
+            app.canvas.select_stop("s1")
+            journey = app.canvas.select_stop("s4")
+            self.assertIsNone(journey)
+            self.assertIsNotNone(app.canvas.route_error)
+            self.assertEqual(len(app.canvas.find_withtag("journey_leg")), 0)
+            panel_text = app.info_text.get("1.0", tk.END)
+            self.assertIn("s1", app.canvas.origin_stop_id)
+            self.assertIn("Маршрут не знайдено", app.status.cget("text"))
+            self.assertIn("❌", panel_text)
+        finally:
+            app.destroy()
+
+    def test_main_window_displays_journey_details(self) -> None:
+        """Бічна панель MainWindow виводить час, пересадки та ділянки знайденого шляху."""
+        net = self._build_routable_network()
+        app = MainWindow(network=net)
+        app.withdraw()
+        try:
+            app.canvas.select_stop("s1")
+            app.canvas.select_stop("s3")
+            panel_text = app.info_text.get("1.0", tk.END)
+            self.assertIn("Ділянки поїздки", panel_text)
+            self.assertIn("08:25", panel_text)
+            self.assertIn("Пересадок: 1", panel_text)
+            self.assertIn("№10", panel_text)
+            self.assertIn("№3", panel_text)
         finally:
             app.destroy()
 

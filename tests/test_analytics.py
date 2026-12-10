@@ -470,5 +470,43 @@ class TestSprint2ChartsWeek6(unittest.TestCase):
         with self.assertRaises(StopNotFoundError):
             plot_travel_time_heatmap(self.frames, "nonexistent_stop")
 
+class TestScenarioComparison(unittest.TestCase):
+    """Тести порівняння буденного та вихідного сценаріїв (Спринт 2, звіт)."""
+
+    def setUp(self) -> None:
+        self.net = Network()
+        self.net.add_node(Stop("s1", "Центр", 50.45, 30.52))
+        self.net.add_node(Stop("s2", "Вокзал", 50.44, 30.49))
+        r1 = Route("r1", "1", Bus(), ["s1", "s2"])
+        self.net.add_route(r1)
+        self.net.add_trip(Trip("t1", r1, 480, "wd", [("s1", 480, 480), ("s2", 495, 495)]))
+        self.net.add_trip(Trip("t2", r1, 500, "wd", [("s1", 500, 500), ("s2", 515, 515)]))
+        self.net.add_trip(Trip("t3", r1, 540, "we", [("s1", 540, 540), ("s2", 555, 555)]))
+        self.frames = NetworkFrames(self.net)
+
+    def test_compare_service_scenarios_metrics(self) -> None:
+        """Перевіряє коректність підрахунку рейсів, інтервалів та пікової години."""
+        df = compare_service_scenarios(self.frames, {"wd"}, {"we"}).set_index("Сценарій")
+        self.assertEqual(df.loc["Буденний день", "Рейсів"], 2)
+        self.assertEqual(df.loc["Буденний день", "Середній інтервал (хв)"], 20.0)
+        self.assertEqual(df.loc["Буденний день", "Пікова година"], "08:00")
+        self.assertEqual(df.loc["Вихідний день", "Рейсів"], 1)
+        self.assertEqual(df.loc["Вихідний день", "Пікова година"], "09:00")
+
+    def test_plot_scenario_hourly_comparison_lines(self) -> None:
+        """Графік порівняння містить 2 серії у фірмових кольорах CityMove."""
+        fig = plot_scenario_hourly_comparison(self.frames, {"wd"}, {"we"})
+        ax = fig.axes[0]
+        self.assertEqual(len(ax.lines), 2)
+        self.assertEqual(ax.lines[0].get_color(), SERIES_COLORS[0])
+        self.assertEqual(ax.lines[1].get_color(), SERIES_COLORS[1])
+
+    def test_plot_scenario_hourly_comparison_empty_raises(self) -> None:
+        """Помилкові дані: порожні вибірки сценаріїв викликають ValueError."""
+        with self.assertRaises(ValueError):
+            plot_scenario_hourly_comparison(self.frames, {"unknown"}, {"missing"})
+        with self.assertRaises(ValueError):
+            plot_scenario_hourly_comparison(NetworkFrames(Network()), {"wd"}, {"we"})
+            
 if __name__ == "__main__":
     unittest.main()
