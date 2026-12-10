@@ -603,3 +603,69 @@ def load_network(
             pass
 
     return network
+
+StopTimeRecord = tuple[str, int, str, int, int]
+
+def iter_stop_times(path: str | Path) -> Iterator[StopTimeRecord]:
+    """
+    Потоково читає stop_times.txt без завантаження всього файлу в пам'ять.
+
+    :param path: шлях до файлу stop_times.txt
+    :return: генератор кортежів (trip_id, stop_sequence, stop_id, arrival_min, departure_min)
+    :raises FileNotFoundError: якщо файл за вказаним шляхом не існує
+    :raises ScheduleError: якщо відсутні обов'язкові колонки або дані рядка некоректні
+    """
+    for line_num, row in enumerate(read_csv(path), start=2):
+        try:
+            trip_id = row['trip_id'].strip()
+            stop_id = row['stop_id'].strip()
+            seq_str = row['stop_sequence'].strip()
+            arr_str = row['arrival_time']
+            dep_str = row['departure_time']
+        except KeyError as exc:
+            raise ScheduleError(
+                f"У файлі {path} відсутня обов'язкова колонка: {exc}"
+            ) from None
+
+        if not trip_id or not stop_id:
+            raise ScheduleError(
+                f"Рядок {line_num} у {path}: порожній trip_id або stop_id"
+            )
+
+        try:
+            stop_sequence = int(seq_str)
+        except ValueError:
+            raise ScheduleError(
+                f"Рядок {line_num} у {path}: некоректний stop_sequence '{seq_str}'"
+            ) from None
+
+        if stop_sequence < 0:
+            raise ScheduleError(
+                f"Рядок {line_num} у {path}: від'ємний stop_sequence ({stop_sequence})"
+            )
+
+        arrival_min = time_to_minutes(arr_str)
+        departure_min = time_to_minutes(dep_str)
+        yield (trip_id, stop_sequence, stop_id, arrival_min, departure_min)
+
+
+def load_stop_times(path: str | Path) -> dict[str, Schedule]:
+    """
+    Завантажує stop_times.txt і групує його за рейсами.
+
+    :param path: шлях до stop_times.txt
+    :return: словник {trip_id: [(stop_id, arrival_min, departure_min), ...]},
+             зупинки кожного рейсу відсортовані за stop_sequence
+    """
+    rows_by_trip: dict[str, list[tuple[int, str, int, int]]] = {}
+
+    for trip_id, seq, stop_id, arrival, departure in iter_stop_times(path):
+        rows_by_trip.setdefault(trip_id, []).append((seq, stop_id, arrival, departure))
+
+    stop_times = {}
+    for trip_id, rows in rows_by_trip.items():
+        rows.sort()
+        schedule = [(stop_id, arrival, departure) for _seq, stop_id, arrival, departure in rows]
+        stop_times[trip_id] = fix_midnight(schedule)
+
+    return stop_times

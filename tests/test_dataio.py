@@ -1,10 +1,13 @@
 import os
+import inspect
 import tempfile
 import unittest
+from pathlib import Path
 
 from src.citymove.dataio import (
     DEFAULT_CACHE_FILENAME, fix_midnight, get_timezone, is_cache_valid,
     load_agency_timezone, load_network, time_to_minutes, validate_feed,
+    iter_stop_times, load_stop_times,
 )
 from src.citymove.domain import (
     RouteNotFoundError, ScheduleError, StopNotFoundError, Tram,
@@ -347,6 +350,72 @@ class TestDataio(unittest.TestCase):
             net = load_network(folder, use_cache=True)
             self.assertEqual(len(net.stops), 2)
             self.assertIn("A", net.stops)
+
+    """Тести для потокового генератора iter_stop_times."""
+
+    def _write_csv(self, directory: str, content: str) -> Path:
+        file_path = Path(directory) / 'stop_times.txt'
+        file_path.write_text(content, encoding='utf-8')
+        return file_path
+
+    def test_is_generator_and_streams_valid_rows(self) -> None:
+        """Перевіряє, що функція є генератором і коректно парсить валідні рядки."""
+        self.assertTrue(inspect.isgeneratorfunction(iter_stop_times))
+        csv_data = (
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "T1,08:00:00,08:02:00,S1,1\n"
+            "T1,25:10:00,25:12:00,S2,2\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_csv(tmp, csv_data)
+            gen = iter_stop_times(path)
+            first = next(gen)
+            self.assertEqual(first, ('T1', 1, 'S1', 480, 482))
+            second = next(gen)
+            self.assertEqual(second, ('T1', 2, 'S2', 1510, 1512))
+            with self.assertRaises(StopIteration):
+                next(gen)
+
+    def test_empty_file_with_header_only_yields_nothing(self) -> None:
+        """Межовий випадок: файл лише із заголовком повертає порожній потік."""
+        csv_data = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_csv(tmp, csv_data)
+            self.assertEqual(list(iter_stop_times(path)), [])
+
+    def test_invalid_stop_sequence_raises_schedule_error(self) -> None:
+        """Помилкові дані: нечисловий або від'ємний stop_sequence викликає ScheduleError."""
+        csv_data = (
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "T1,08:00:00,08:02:00,S1,abc\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_csv(tmp, csv_data)
+            with self.assertRaises(ScheduleError):
+                list(iter_stop_times(path))
+
+    def test_missing_required_column_raises_schedule_error(self) -> None:
+        """Помилкові дані: відсутність обов'язкової колонки викликає ScheduleError."""
+        csv_data = (
+            "trip_id,arrival_time,departure_time,stop_id\n"
+            "T1,08:00:00,08:02:00,S1\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_csv(tmp, csv_data)
+            with self.assertRaises(ScheduleError):
+                list(iter_stop_times(path))
+
+    def test_load_stop_times_integration(self) -> None:
+        """Перевіряє сумісність оновленої load_stop_times із iter_stop_times."""
+        csv_data = (
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "T1,00:05:00,00:06:00,S2,2\n"
+            "T1,23:50:00,23:55:00,S1,1\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_csv(tmp, csv_data)
+            result = load_stop_times(path)
+            self.assertEqual(result['T1'], [('S1', 1430, 1435), ('S2', 1445, 1446)])
 
 if __name__ == '__main__':
     unittest.main()
