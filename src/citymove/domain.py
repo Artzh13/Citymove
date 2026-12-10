@@ -14,7 +14,7 @@ __all__ = [
     "NetworkError", "StopNotFoundError", "RouteNotFoundError", "DisconnectedNetworkError",
     "ScheduleError", "DuplicateEntityError",
     "Stop", "TransportUnit", "Bus", "Tram", "Trolleybus", "Metro",
-    "Route", "Passenger", "Trip", "Network",
+    "Route", "Passenger", "Trip", "ServiceCalendar", "Network",
 ]
 
 # Ребро графа: (to_stop_id, departure_min, travel_min, trip_id)
@@ -408,6 +408,26 @@ class Trip:
                 f"service_id={self.service_id!r}, stops={len(self.stop_times)})")
 
 
+class ServiceCalendar:
+    """
+    Дні курсування рейсів: service_id -> множина днів тижня (0 — понеділок, 6 — неділя).
+    Невідомий service_id (мініфід, синтетика) вважається активним щодня.
+
+    Атрибути:
+        days (dict[str, set[int]]): Дні тижня, у які діє кожен service_id.
+    """
+
+    def __init__(self, days: dict[str, set[int]] | None = None) -> None:
+        self.days = days or {}
+
+    def is_active(self, service_id: str, weekday: int) -> bool:
+        """Перевіряє, чи курсують рейси з цим service_id у заданий день тижня."""
+        return weekday in self.days.get(service_id, range(7))
+
+    def __repr__(self) -> str:
+        return f"ServiceCalendar(services={len(self.days)})"
+
+
 # ───────────────────────────── Агрегат ─────────────────────────────
 
 class Network:
@@ -425,6 +445,7 @@ class Network:
         edges (dict[str, list[tuple[str, int, int, str]]]): Список суміжності графа для алгоритму Дейкстри.
             Формат: {from_stop_id: [(to_stop_id, departure_min, travel_min, trip_id), ...]},
             кожен список відсортований за часом відправлення.
+        calendar (ServiceCalendar): Дні курсування рейсів (заповнюється з calendar.txt).
     """
 
     def __init__(self, transfer_time: int = 5) -> None:
@@ -433,6 +454,7 @@ class Network:
         self.routes: dict[str, Route] = {}
         self.trips: dict[str, Trip] = {}
         self.transfer_time: int = transfer_time
+        self.calendar: ServiceCalendar = ServiceCalendar()
 
         self.edges: dict[str, list[Edge]] = {}
 
