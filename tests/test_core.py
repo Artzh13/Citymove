@@ -21,6 +21,13 @@ from src.citymove.core import (
     all_pairs_dijkstra,
     compare_floyd_warshall_vs_dijkstra,
     TransportRouter,
+    active_trips,
+    walking_matrix,
+    distance_matrix,
+    reachability,
+    coverage_from,
+    coverage_all,
+    isochrone_stops,
 )
 from src.citymove.domain import (
     Stop,
@@ -31,6 +38,7 @@ from src.citymove.domain import (
     StopNotFoundError,
     RouteNotFoundError,
     DisconnectedNetworkError,
+    ServiceCalendar,
 )
 
 def make_network(trips: list[tuple[str, list[tuple[str, int, int]]]]) -> Network:
@@ -452,6 +460,73 @@ class TestFloydWarshallAndComparison(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             floyd_warshall_matrix(np.array([[0.0, -5.0], [np.inf, 0.0]]))
+
+
+class TestIsochronesAndWeekday(unittest.TestCase):
+    """Тиждень 7: ізохрони на статичній матриці і фільтр рейсів за днем тижня."""
+
+    def setUp(self) -> None:
+        # Лінія A -> B -> C: по 10 хв на перегін, D ізольована
+        self.net = make_network([("t1", [("A", 600, 600), ("B", 610, 610), ("C", 620, 620)])])
+        self.idx, self.dist = distance_matrix(self.net)
+
+    def test_line_known_coverage(self) -> None:
+        """З A за 10 хв досяжні A і B, за 20 хв — ще й C; D недосяжна ніколи."""
+        a = self.idx["A"]
+        self.assertEqual(coverage_from(self.dist, a, (10, 20)), {10: 0.5, 20: 0.75})
+        self.assertEqual(isochrone_stops(self.idx, self.dist, "A", 20), ["A", "B", "C"])
+        # Пари: 4 діагональні + A-B, B-C, A-C (20 хв) = 7 з 16
+        self.assertEqual(coverage_all(self.dist, (20,)), {20: 7 / 16})
+
+    def test_zero_limit_only_source(self) -> None:
+        """Межовий: ліміт 0 — досяжна лише сама зупинка."""
+        self.assertEqual(isochrone_stops(self.idx, self.dist, "B", 0), ["B"])
+        self.assertEqual(coverage_from(self.dist, self.idx["B"], (0,)), {0: 0.25})
+
+    def test_isochrone_invalid_inputs(self) -> None:
+        """Помилкові дані: від'ємний ліміт, невідома зупинка, порожня матриця."""
+        with self.assertRaises(ValueError):
+            reachability(self.dist, -1)
+        with self.assertRaises(StopNotFoundError):
+            isochrone_stops(self.idx, self.dist, "Z", 15)
+        with self.assertRaises(ValueError):
+            coverage_all(np.zeros((0, 0)))
+
+    def test_sunday_filter_removes_weekday_trips(self) -> None:
+        """Фільтр неділі прибирає будні рейси з графа, матриці і пошуку."""
+        net = make_network([("t1", [("A", 600, 600), ("B", 610, 610)])])
+        net.calendar = ServiceCalendar({"weekday": {0, 1, 2, 3, 4}})
+
+        self.assertEqual(len(active_trips(net, 0)), 1)
+        self.assertEqual(active_trips(net, 6), [])
+        _, mat = build_travel_time_matrix(net, weekday=6)
+        self.assertTrue(np.isinf(mat[0, 1]))
+        self.assertEqual(find_journey(net, "A", "B", 590.0, weekday=0).arrival, 610.0)
+        with self.assertRaises(RouteNotFoundError):
+            find_journey(net, "A", "B", 590.0, weekday=6)
+        with self.assertRaises(RouteNotFoundError):
+            TransportRouter(net, weekday=6).shortest_path_from("A", "B", 590.0)
+        with self.assertRaises(ValueError):
+            active_trips(net, 7)
+
+    def test_walking_matrix_boundary(self) -> None:
+        """Пішохідна матриця симетрична, з нулями на діагоналі й inf далі за max_m."""
+        stops = [Stop("P", "P", 50.0, 30.0), Stop("Q", "Q", 50.001, 30.0), Stop("R", "R", 50.1, 30.0)]
+        walk = walking_matrix(stops, 200, 4.5)
+        self.assertTrue(np.array_equal(walk, walk.T))
+        self.assertTrue(np.all(np.diag(walk) == 0))
+        # P-Q ≈ 111 м ≈ 1,5 хв пішки, P-R ≈ 11 км — далі за межу
+        self.assertAlmostEqual(walk[0, 1], 111.19 / 75, places=2)
+        self.assertTrue(np.isinf(walk[0, 2]))
+        with self.assertRaises(ValueError):
+            walking_matrix(stops, 200, 0)
+
+    def test_distance_matrix_with_walking_joins_parts(self) -> None:
+        """Пішки C -> D (≈1,4 км) зшивають ізольовану D з лінією."""
+        _, dist = distance_matrix(self.net, max_walk_m=2000, walk_kmh=6)
+        a, d = self.idx["A"], self.idx["D"]
+        self.assertTrue(np.isfinite(dist[a, d]))
+        self.assertGreater(dist[a, d], 20.0)
 
 
 if __name__ == '__main__':

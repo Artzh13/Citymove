@@ -85,3 +85,10 @@
 - `ServiceCalendar(days)` — `days: dict[str, set[int]]`, `service_id → {0..6}`, де 0 — понеділок. `is_active(service_id, weekday)`; невідомий `service_id` (мініфід, синтетика) вважається активним щодня. `services_on`, `is_weekend` і `Schedule` додає роль A.
 - `load_network(source)` і `validate_feed(source)` приймають шлях до папки, шлях до `.zip` (без розпакування) або вже відкритий `GtfsFeed`. Неіснуючий фід: `load_network` кидає `ScheduleError`, `validate_feed` повертає звіт з переліком відсутніх файлів (у строгому режимі — `ScheduleError`).
 - `GtfsFeed(path)` — контекстний менеджер: `has(name)`, `header(name)`, `rows(name)`, `open(name)`, `iter_stop_times()`. Zip читається лише всередині `with`; папку можна й без `with`.
+
+## 8. Ізохрони і фільтр за днем (core, Спринт 2, тиждень 7)
+
+- `active_trips(network, weekday=None)` — рейси, активні в день `weekday` (0 — понеділок) за `network.calendar`; `None` — усі рейси; день поза 0..6 — `ValueError`. Параметр `weekday` приймають `build_graph`, `build_travel_time_matrix`, `find_journey` і `TransportRouter`.
+- `walking_matrix(stops, max_m, speed_kmh)` — час пішки (хв) за гаверсинусом, `inf` далі за `max_m`.
+- `distance_matrix(network, weekday=None, max_walk_m=0, walk_kmh=4.5)` → `(stop_to_idx, dist)` — статична матриця найкоротших часів (рейси дня + пішки, Дейкстра × N). Очікування транспорту не враховує.
+- `LIMITS = (15, 30, 45)`; `reachability(dist, minutes)` — булева маска; `coverage_from(dist, source_idx, limits)` і `coverage_all(dist, limits)` → `{ліміт: частка}` (сама зупинка теж рахується); `isochrone_stops(stop_to_idx, dist, stop_id, minutes)` → список `stop_id`. Від'ємний ліміт — `ValueError`, невідома зупинка — `StopNotFoundError`.
