@@ -1,12 +1,15 @@
 import csv
+import io
 import pickle
+import zipfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .domain import (
-    Bus, Metro, Network, Route, ScheduleError, Stop, Tram, TransportUnit, Trip, Trolleybus,
-    StopNotFoundError, RouteNotFoundError,
+    Bus, Metro, Network, Route, ScheduleError, ServiceCalendar, Stop, Tram, TransportUnit, Trip,
+    Trolleybus, StopNotFoundError, RouteNotFoundError,
 )
 
 Schedule = list[tuple[str, int, int]]
@@ -27,6 +30,101 @@ def read_csv(path: str | Path) -> Iterator[dict[str, str]]:
     """
     with open(path, mode='r', encoding='utf-8-sig', newline='') as file:
         yield from csv.DictReader(file)
+
+
+class GtfsFeed:
+    """
+    Єдиний інтерфейс читання GTFS-фіда з папки або з .zip без розпакування (Adapter).
+    Zip відкривається в __enter__ і закривається в __exit__ (Context Manager):
+
+        with GtfsFeed('data/gtfs_kyiv.zip') as feed:
+            for row in feed.rows('stops.txt'): ...
+
+    Папку можна читати й без with.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._zip: zipfile.ZipFile | None = None
+        self._members: dict[str, str] = {}
+
+    def __enter__(self) -> 'GtfsFeed':
+        if not self.path.exists():
+            raise ScheduleError(f"Фід не знайдено: {self.path}")
+        if self.is_zip:
+            try:
+                self._zip = zipfile.ZipFile(self.path)
+            except zipfile.BadZipFile:
+                raise ScheduleError(f"Пошкоджений zip-архів фіда: {self.path}") from None
+            # деякі фіди пакують файли в підпапку архіву, тому шукаємо за кінцем імені
+            for member in self._zip.namelist():
+                if not member.endswith('/') and not member.startswith('__MACOSX'):
+                    self._members.setdefault(member.rsplit('/', 1)[-1], member)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._zip:
+            self._zip.close()
+            self._zip = None
+            self._members = {}
+        # False — виняток з тіла with не «ковтаємо»
+        return False
+
+    @property
+    def is_zip(self) -> bool:
+        """True, якщо фід — zip-архів."""
+        return self.path.suffix.lower() == '.zip'
+
+    def _require_open(self) -> None:
+        # у неіснуючому фіді просто немає файлів, а наявний zip читається лише всередині with
+        if self.is_zip and self._zip is None and self.path.exists():
+            raise ScheduleError(f"Zip-фід {self.path.name} треба відкрити через 'with GtfsFeed(...)'")
+
+    def has(self, name: str) -> bool:
+        """Перевіряє, чи є у фіді файл name (напр. 'calendar.txt')."""
+        self._require_open()
+        if self._zip:
+            return name in self._members
+        return (self.path / name).is_file()
+
+    def open(self, name: str) -> io.TextIOBase:
+        """Відкриває файл фіда як текстовий потік (BOM у UTF-8 відкидається)."""
+        self._require_open()
+        if self._zip:
+            if name not in self._members:
+                raise ScheduleError(f"Файл {name} відсутній в архіві {self.path.name}")
+            return io.TextIOWrapper(self._zip.open(self._members[name]), encoding='utf-8-sig', newline='')
+        return open(self.path / name, encoding='utf-8-sig', newline='')
+
+    def header(self, name: str) -> list[str]:
+        """Повертає назви колонок файлу (порожній список для порожнього файлу)."""
+        with self.open(name) as file:
+            return csv.DictReader(file).fieldnames or []
+
+    def rows(self, name: str) -> Iterator[dict[str, str]]:
+        """Построчно віддає рядки файлу у вигляді словників {колонка: значення}."""
+        with self.open(name) as file:
+            yield from csv.DictReader(file)
+
+    def iter_stop_times(self) -> Iterator['StopTimeRecord']:
+        """Потоково читає stop_times.txt фіда, як і iter_stop_times(path)."""
+        return parse_stop_times(self.rows('stop_times.txt'), f"{self.path.name}/stop_times.txt")
+
+    def __repr__(self) -> str:
+        return f"GtfsFeed({str(self.path)!r})"
+
+
+@contextmanager
+def open_feed(source: 'str | Path | GtfsFeed') -> Iterator[GtfsFeed]:
+    """
+    Дає відкритий GtfsFeed для шляху до папки, шляху до zip або вже відкритого фіда.
+    Чужий GtfsFeed не закриваємо — ним керує той, хто його відкрив.
+    """
+    if isinstance(source, GtfsFeed):
+        yield source
+    else:
+        with GtfsFeed(source) as feed:
+            yield feed
 
 
 def time_to_minutes(time_str: str) -> int:
@@ -76,14 +174,14 @@ def fix_midnight(schedule: Schedule) -> Schedule:
     return result
 
 
-def load_stops(path: str | Path) -> dict[str, Stop]:
+def load_stops(feed: GtfsFeed) -> dict[str, Stop]:
     """
     Завантажує зупинки зі stops.txt.
-    :param path: шлях до stops.txt
+    :param feed: відкритий GtfsFeed
     :return: словник {stop_id: Stop}
     """
     stops = {}
-    for row in read_csv(path):
+    for row in feed.rows('stops.txt'):
         stop_id = row['stop_id']
         lat = float(row['stop_lat'])
         lon = float(row['stop_lon'])
@@ -91,38 +189,12 @@ def load_stops(path: str | Path) -> dict[str, Stop]:
     return stops
 
 
-def load_stop_times(path: str | Path) -> dict[str, Schedule]:
-    """
-    Завантажує stop_times.txt і групує його за рейсами.
-    :param path: шлях до stop_times.txt
-    :return: словник {trip_id: [(stop_id, arrival_min, departure_min), ...]},
-             зупинки кожного рейсу відсортовані за stop_sequence
-    """
-    rows_by_trip: dict[str, list[tuple[int, str, int, int]]] = {}
-
-    for row in read_csv(path):
-        rows_by_trip.setdefault(row['trip_id'], []).append((
-            int(row['stop_sequence']),
-            row['stop_id'],
-            time_to_minutes(row['arrival_time']),
-            time_to_minutes(row['departure_time']),
-        ))
-
-    stop_times = {}
-    for trip_id, rows in rows_by_trip.items():
-        rows.sort()
-        schedule = [(stop_id, arrival, departure) for _seq, stop_id, arrival, departure in rows]
-        stop_times[trip_id] = fix_midnight(schedule)
-
-    return stop_times
-
-
-def load_routes(path: str | Path, trip_rows: list[dict[str, str]],
+def load_routes(feed: GtfsFeed, trip_rows: list[dict[str, str]],
                 stop_times: dict[str, Schedule]) -> dict[str, Route]:
     """
     Завантажує маршрути з routes.txt.
     Список зупинок маршруту береться з його найдовшого рейсу (без повторів).
-    :param path: шлях до routes.txt
+    :param feed: відкритий GtfsFeed
     :param trip_rows: рядки з trips.txt (лише рейси, для яких є розклад)
     :param stop_times: результат load_stop_times()
     :return: словник {route_id: Route}
@@ -135,7 +207,7 @@ def load_routes(path: str | Path, trip_rows: list[dict[str, str]],
             longest_trip[route_id] = trip_id
 
     routes = {}
-    for row in read_csv(path):
+    for row in feed.rows('routes.txt'):
         route_id = row['route_id']
 
         schedule = stop_times.get(longest_trip.get(route_id), [])
@@ -288,8 +360,18 @@ def load_agency_timezone(path: str | Path) -> str:
     path = Path(path)
     if not path.exists():
         raise ScheduleError(f"Файл agency не знайдено: {path}")
+    return parse_agency_timezone(read_csv(path))
 
-    for row in read_csv(path):
+
+def parse_agency_timezone(rows: Iterable[dict[str, str]]) -> str:
+    """
+    Бере та валідує часову зону з першого запису agency.txt.
+
+    :param rows: рядки agency.txt (з read_csv або GtfsFeed.rows)
+    :return: назва часової зони
+    :raises ScheduleError: якщо поле agency_timezone відсутнє, зона некоректна або записів немає
+    """
+    for row in rows:
         tz_name = row.get('agency_timezone', '').strip()
         if not tz_name:
             raise ScheduleError("Поле 'agency_timezone' порожнє або відсутнє в agency.txt")
@@ -316,6 +398,32 @@ def get_timezone(tz_name: str) -> ZoneInfo:
         raise ScheduleError(f"Невідома або некоректна часова зона: '{tz_name}'") from None
 
 
+WEEKDAY_COLUMNS = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday')
+
+
+def load_calendar(feed: GtfsFeed) -> ServiceCalendar:
+    """
+    Перетворює calendar.txt на ServiceCalendar {service_id: {дні тижня 0..6}}.
+    Фід без calendar.txt дає порожній календар — тоді всі рейси вважаються щоденними.
+    calendar_dates.txt (винятки за датами) поки не враховується.
+
+    :param feed: відкритий GtfsFeed
+    :return: ServiceCalendar
+    :raises ScheduleError: якщо в calendar.txt немає service_id або колонки якогось дня тижня
+    """
+    if not feed.has('calendar.txt'):
+        return ServiceCalendar()
+
+    missing = {'service_id', *WEEKDAY_COLUMNS} - set(feed.header('calendar.txt'))
+    if missing:
+        raise ScheduleError(f"У calendar.txt відсутні обов'язкові колонки: {sorted(missing)}")
+
+    days = {}
+    for row in feed.rows('calendar.txt'):
+        days[row['service_id']] = {i for i, day in enumerate(WEEKDAY_COLUMNS) if row[day].strip() == '1'}
+    return ServiceCalendar(days)
+
+
 REQUIRED_GTFS_HEADERS: dict[str, set[str]] = {
     'stops.txt': {'stop_id', 'stop_name', 'stop_lat', 'stop_lon'},
     'routes.txt': {'route_id', 'route_short_name', 'route_type'},
@@ -324,7 +432,7 @@ REQUIRED_GTFS_HEADERS: dict[str, set[str]] = {
 }
 
 
-def validate_feed(folder: str | Path, strict: bool = False) -> FeedValidationReport:
+def validate_feed(source: str | Path | GtfsFeed, strict: bool = False) -> FeedValidationReport:
     """
     Валідує структуру та посилальну цілісність GTFS-фіда.
 
@@ -337,7 +445,7 @@ def validate_feed(folder: str | Path, strict: bool = False) -> FeedValidationRep
       - Посилальну цілісність: чи кожен trip_id зі stop_times існує в trips;
       - Коректність записів часу у stop_times.
 
-    :param folder: шлях до папки з файлами GTFS
+    :param source: шлях до папки чи .zip з файлами GTFS або вже відкритий GtfsFeed
     :param strict: якщо True, негайно викидає виняток при критичних помилках
                    (StopNotFoundError, RouteNotFoundError, ScheduleError)
     :return: об'єкт FeedValidationReport зі списком знайдених помилок та попереджень
@@ -345,13 +453,20 @@ def validate_feed(folder: str | Path, strict: bool = False) -> FeedValidationRep
     :raises RouteNotFoundError: у строгому режимі, якщо маршрут не знайдено
     :raises ScheduleError: у строгому режимі, якщо файли, поля чи посилання на рейси некоректні
     """
-    folder = Path(folder)
+    if not isinstance(source, GtfsFeed) and not Path(source).exists():
+        # відсутній фід — не виняток, а звіт з переліком відсутніх обов'язкових файлів
+        return _check_feed(GtfsFeed(source), strict)
+    with open_feed(source) as feed:
+        return _check_feed(feed, strict)
+
+
+def _check_feed(feed: GtfsFeed, strict: bool) -> FeedValidationReport:
+    """Проганяє всі перевірки validate_feed по відкритому фіду."""
     report = FeedValidationReport()
 
     #перевірка наявності обов'язкових файлів та колонок
     for filename, required_cols in REQUIRED_GTFS_HEADERS.items():
-        file_path = folder / filename
-        if not file_path.exists():
+        if not feed.has(filename):
             msg = f"Обов'язковий файл {filename} відсутній у фіді"
             report.add_error(msg)
             if strict:
@@ -359,44 +474,43 @@ def validate_feed(folder: str | Path, strict: bool = False) -> FeedValidationRep
             continue
 
         try:
-            with open(file_path, mode='r', encoding='utf-8-sig', newline='') as f:
-                reader = csv.reader(f)
-                header = next(reader, None)
-                if header is None:
-                    msg = f"Файл {filename} порожній"
-                    report.add_error(msg)
-                    if strict:
-                        raise ScheduleError(msg)
-                    continue
-                missing_cols = required_cols - set(header)
-                if missing_cols:
-                    msg = f"У {filename} відсутні обов'язкові колонки: {sorted(missing_cols)}"
-                    report.add_error(msg)
-                    if strict:
-                        raise ScheduleError(msg)
+            header = feed.header(filename)
         except OSError as exc:
             msg = f"Помилка читання файлу {filename}: {exc}"
             report.add_error(msg)
             if strict:
                 raise ScheduleError(msg) from exc
+            continue
+
+        if not header:
+            msg = f"Файл {filename} порожній"
+            report.add_error(msg)
+            if strict:
+                raise ScheduleError(msg)
+            continue
+        missing_cols = required_cols - set(header)
+        if missing_cols:
+            msg = f"У {filename} відсутні обов'язкові колонки: {sorted(missing_cols)}"
+            report.add_error(msg)
+            if strict:
+                raise ScheduleError(msg)
 
     #перевірка часової зони агентства (agency.txt)
-    agency_path = folder / 'agency.txt'
-    if agency_path.exists():
+    if feed.has('agency.txt'):
         try:
-            load_agency_timezone(agency_path)
+            parse_agency_timezone(feed.rows('agency.txt'))
         except ScheduleError as exc:
             report.add_error(str(exc))
             if strict:
                 raise
 
     #якщо критичні файли відсутні, подальшу перевірку цілісності припиняємо
-    if not (folder / 'stops.txt').exists() or not (folder / 'stop_times.txt').exists():
+    if not feed.has('stops.txt') or not feed.has('stop_times.txt'):
         return report
 
     #Валідація зупинок (stops.txt): наявність ID, валідність координат і назв
     known_stops: set[str] = set()
-    for row in read_csv(folder / 'stops.txt'):
+    for row in feed.rows('stops.txt'):
         stop_id = row.get('stop_id', '').strip()
         if stop_id:
             known_stops.add(stop_id)
@@ -424,17 +538,17 @@ def validate_feed(folder: str | Path, strict: bool = False) -> FeedValidationRep
 
     #валідація маршрутів (routes.txt) та рейсів (trips.txt)
     known_routes: set[str] = set()
-    if (folder / 'routes.txt').exists():
-        for row in read_csv(folder / 'routes.txt'):
+    if feed.has('routes.txt'):
+        for row in feed.rows('routes.txt'):
             route_id = row.get('route_id', '').strip()
             if route_id:
                 known_routes.add(route_id)
         report.stats['routes_count'] = len(known_routes)
 
     known_trips: set[str] = set()
-    if (folder / 'trips.txt').exists():
+    if feed.has('trips.txt'):
         missing_routes: set[str] = set()
-        for row in read_csv(folder / 'trips.txt'):
+        for row in feed.rows('trips.txt'):
             trip_id = row.get('trip_id', '').strip()
             if trip_id:
                 known_trips.add(trip_id)
@@ -454,7 +568,7 @@ def validate_feed(folder: str | Path, strict: bool = False) -> FeedValidationRep
     missing_trips: set[str] = set()
     stop_times_count = 0
 
-    for row in read_csv(folder / 'stop_times.txt'):
+    for row in feed.rows('stop_times.txt'):
         stop_times_count += 1
         stop_id = row.get('stop_id', '').strip()
         if stop_id and stop_id not in known_stops:
@@ -551,48 +665,56 @@ def load_network_cache(cache_file: str | Path) -> Network:
 
 
 def load_network(
-    folder: str | Path,
+    source: str | Path | GtfsFeed,
     transfer_time: int = 5,
     strict_validation: bool = False,
     use_cache: bool = False,
     cache_filename: str = DEFAULT_CACHE_FILENAME,
 ) -> Network:
     """
-    Завантажує GTFS-фід із папки, визначає часову зону та будує мережу.
-    Підтримує бінарне кешування для прискореного завантаження.
+    Завантажує GTFS-фід, визначає часову зону, календар і будує мережу.
+    Фід відкривається один раз і для валідації, і для побудови мережі.
+    Бінарний кеш підтримується лише для фіда-папки.
 
-    :param folder: шлях до папки з файлами GTFS (напр. data/gtfs_static)
+    :param source: шлях до папки чи .zip з GTFS (напр. data/gtfs_static, data/gtfs_kyiv.zip)
+                   або вже відкритий GtfsFeed
     :param transfer_time: час на пересадку у хвилинах
     :param strict_validation: якщо True, валідатор викидає винятки при критичних помилках
     :param use_cache: якщо True, використовує збережений бінарний кеш за його наявності та свіжості
     :param cache_filename: ім'я файлу бінарного кешу
-    :return: готовий Network із полем timezone та прикріпленим звітом validation_report
+    :return: готовий Network із полями timezone, calendar та прикріпленим звітом validation_report
+    :raises ScheduleError: якщо фіда за шляхом немає або zip пошкоджено
     """
-    folder = Path(folder)
+    folder = source.path if isinstance(source, GtfsFeed) else Path(source)
+    use_cache = use_cache and folder.is_dir()
     cache_path = folder / cache_filename
 
     if use_cache and is_cache_valid(folder, cache_path):
         try:
-            return load_network_cache(cache_path)
+            cached = load_network_cache(cache_path)
+            # кеш, збережений до появи календаря, не підходить — перебудовуємо
+            if getattr(cached, 'calendar', None) is not None:
+                return cached
         except Exception:
             # Якщо файл кешу пошкоджено, відкатуємося до стандартного завантаження
             pass
 
-    report = validate_feed(folder, strict=strict_validation)
+    with open_feed(source) as feed:
+        report = validate_feed(feed, strict=strict_validation)
 
-    stops = load_stops(folder / 'stops.txt')
-    stop_times = load_stop_times(folder / 'stop_times.txt')
-    trip_rows = [row for row in read_csv(folder / 'trips.txt') if row['trip_id'] in stop_times]
+        stops = load_stops(feed)
+        stop_times = group_stop_times(feed.iter_stop_times())
+        trip_rows = [row for row in feed.rows('trips.txt') if row['trip_id'] in stop_times]
 
-    routes = load_routes(folder / 'routes.txt', trip_rows, stop_times)
-    trips = load_trips(trip_rows, routes, stop_times)
-    network = build_network(stops, routes, trips, transfer_time)
+        routes = load_routes(feed, trip_rows, stop_times)
+        trips = load_trips(trip_rows, routes, stop_times)
+        network = build_network(stops, routes, trips, transfer_time)
 
-    agency_path = folder / 'agency.txt'
-    if agency_path.exists():
-        network.timezone = load_agency_timezone(agency_path)
-    else:
-        network.timezone = 'UTC'
+        if feed.has('agency.txt'):
+            network.timezone = parse_agency_timezone(feed.rows('agency.txt'))
+        else:
+            network.timezone = 'UTC'
+        network.calendar = load_calendar(feed)
 
     network.validation_report = report
 
@@ -615,7 +737,19 @@ def iter_stop_times(path: str | Path) -> Iterator[StopTimeRecord]:
     :raises FileNotFoundError: якщо файл за вказаним шляхом не існує
     :raises ScheduleError: якщо відсутні обов'язкові колонки або дані рядка некоректні
     """
-    for line_num, row in enumerate(read_csv(path), start=2):
+    yield from parse_stop_times(read_csv(path), path)
+
+
+def parse_stop_times(rows: Iterable[dict[str, str]], path: str | Path) -> Iterator[StopTimeRecord]:
+    """
+    Перетворює рядки stop_times.txt на типізовані записи (спільно для файлу і GtfsFeed).
+
+    :param rows: рядки stop_times.txt у вигляді словників
+    :param path: назва джерела для повідомлень про помилки
+    :return: генератор кортежів (trip_id, stop_sequence, stop_id, arrival_min, departure_min)
+    :raises ScheduleError: якщо відсутні обов'язкові колонки або дані рядка некоректні
+    """
+    for line_num, row in enumerate(rows, start=2):
         try:
             trip_id = row['trip_id'].strip()
             stop_id = row['stop_id'].strip()
@@ -657,9 +791,20 @@ def load_stop_times(path: str | Path) -> dict[str, Schedule]:
     :return: словник {trip_id: [(stop_id, arrival_min, departure_min), ...]},
              зупинки кожного рейсу відсортовані за stop_sequence
     """
+    return group_stop_times(iter_stop_times(path))
+
+
+def group_stop_times(records: Iterable[StopTimeRecord]) -> dict[str, Schedule]:
+    """
+    Групує записи stop_times за рейсами.
+
+    :param records: результат iter_stop_times() або GtfsFeed.iter_stop_times()
+    :return: словник {trip_id: [(stop_id, arrival_min, departure_min), ...]},
+             зупинки кожного рейсу відсортовані за stop_sequence
+    """
     rows_by_trip: dict[str, list[tuple[int, str, int, int]]] = {}
 
-    for trip_id, seq, stop_id, arrival, departure in iter_stop_times(path):
+    for trip_id, seq, stop_id, arrival, departure in records:
         rows_by_trip.setdefault(trip_id, []).append((seq, stop_id, arrival, departure))
 
     stop_times = {}

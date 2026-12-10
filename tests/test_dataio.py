@@ -2,12 +2,13 @@ import os
 import inspect
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from src.citymove.dataio import (
     DEFAULT_CACHE_FILENAME, fix_midnight, get_timezone, is_cache_valid,
     load_agency_timezone, load_network, time_to_minutes, validate_feed,
-    iter_stop_times, load_stop_times,
+    iter_stop_times, load_stop_times, GtfsFeed, load_calendar,
 )
 from src.citymove.domain import (
     RouteNotFoundError, ScheduleError, StopNotFoundError, Tram,
@@ -416,6 +417,108 @@ class TestDataio(unittest.TestCase):
             path = self._write_csv(tmp, csv_data)
             result = load_stop_times(path)
             self.assertEqual(result['T1'], [('S1', 1430, 1435), ('S2', 1445, 1446)])
+
+
+MINI_FEED = Path(__file__).parent / 'fixtures' / 'mini_gtfs'
+KYIV_FEED = Path(__file__).resolve().parents[1] / 'data' / 'gtfs_static'
+
+
+def zip_feed(folder: Path, zip_path: Path, prefix: str = '') -> Path:
+    """Пакує всі .txt фіда в zip (prefix — підпапка всередині архіву)."""
+    with zipfile.ZipFile(zip_path, 'w') as archive:
+        for file in Path(folder).glob('*.txt'):
+            archive.write(file, prefix + file.name)
+    return zip_path
+
+
+class TestGtfsFeed(unittest.TestCase):
+    """Тести GtfsFeed: читання фіда з папки і з zip без розпакування (тиждень 6)."""
+
+    def test_zip_and_folder_give_same_network(self):
+        """Zip і папка дають однакову мережу: кількості, ребра, часова зона."""
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = zip_feed(MINI_FEED, Path(tmp) / 'mini.zip')
+            from_zip = load_network(zip_path)
+        from_folder = load_network(MINI_FEED)
+
+        self.assertEqual(len(from_zip.stops), len(from_folder.stops))
+        self.assertEqual(len(from_zip.routes), len(from_folder.routes))
+        self.assertEqual(len(from_zip.trips), len(from_folder.trips))
+        self.assertEqual(from_zip.edges, from_folder.edges)
+        self.assertEqual(from_zip.timezone, "Europe/Kyiv")
+
+    def test_zip_with_subfolder_and_open_feed_reused(self):
+        """Файли в підпапці архіву знаходяться; відкритий фід годиться і для валідації, і для мережі."""
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = zip_feed(MINI_FEED, Path(tmp) / 'mini.zip', prefix='gtfs/')
+            with GtfsFeed(zip_path) as feed:
+                self.assertTrue(feed.has('stops.txt'))
+                self.assertFalse(feed.has('calendar.txt'))
+                self.assertIn('stop_lat', feed.header('stops.txt'))
+                self.assertTrue(validate_feed(feed).is_valid)
+                network = load_network(feed)
+                records = list(feed.iter_stop_times())
+        self.assertEqual(len(network.trips), 3)
+        self.assertEqual(records, list(iter_stop_times(MINI_FEED / 'stop_times.txt')))
+
+    def test_zip_closed_after_exception_inside_with(self):
+        """Межовий: виняток у тілі with не ковтається, а архів після нього закритий."""
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = zip_feed(MINI_FEED, Path(tmp) / 'mini.zip')
+            feed = GtfsFeed(zip_path)
+            with self.assertRaises(RuntimeError):
+                with feed:
+                    archive = feed._zip
+                    raise RuntimeError("збій під час читання")
+            self.assertIsNone(feed._zip)
+            self.assertIsNone(archive.fp)
+            # поза with zip читати не можна
+            with self.assertRaises(ScheduleError):
+                feed.has('stops.txt')
+
+    def test_missing_or_broken_feed_raises_schedule_error(self):
+        """Помилкові дані: неіснуючий шлях і пошкоджений zip дають ScheduleError."""
+        with self.assertRaises(ScheduleError):
+            load_network('немає_такого_фіда.zip')
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = Path(tmp) / 'broken.zip'
+            broken.write_text("це не zip", encoding='utf-8')
+            with self.assertRaises(ScheduleError):
+                with GtfsFeed(broken):
+                    pass
+
+    def test_calendar_parsed_into_network(self):
+        """calendar.txt -> ServiceCalendar: будні та вихідні, невідомий service_id діє щодня."""
+        feed = dict(FEED)
+        feed['calendar.txt'] = ("service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday\n"
+                                "weekday,1,1,1,1,1,0,0\n"
+                                "weekend,0,0,0,0,0,1,1\n")
+        with tempfile.TemporaryDirectory() as folder:
+            for name, content in feed.items():
+                Path(folder, name).write_text(content, encoding='utf-8')
+            network = load_network(folder)
+
+        self.assertEqual(network.calendar.days, {'weekday': {0, 1, 2, 3, 4}, 'weekend': {5, 6}})
+        self.assertTrue(network.calendar.is_active('weekday', 0))
+        self.assertFalse(network.calendar.is_active('weekday', 6))
+        self.assertTrue(network.calendar.is_active('невідомий', 6))
+
+    def test_calendar_missing_column_raises(self):
+        """Помилкові дані: у calendar.txt немає колонки дня тижня -> ScheduleError."""
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'calendar.txt').write_text("service_id,monday\nweekday,1\n", encoding='utf-8')
+            with self.assertRaises(ScheduleError):
+                load_calendar(GtfsFeed(folder))
+
+    @unittest.skipUnless((KYIV_FEED / 'calendar.txt').exists(), "немає київського фіда")
+    def test_kyiv_calendar_weekday_vs_sunday(self):
+        """На київському фіді: 13 711 рейсів у понеділок і 10 682 у неділю."""
+        feed = GtfsFeed(KYIV_FEED)
+        calendar = load_calendar(feed)
+        services = [row['service_id'] for row in feed.rows('trips.txt')]
+        self.assertEqual(sum(calendar.is_active(s, 0) for s in services), 13711)
+        self.assertEqual(sum(calendar.is_active(s, 6) for s in services), 10682)
+
 
 if __name__ == '__main__':
     unittest.main()

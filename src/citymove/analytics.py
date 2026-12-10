@@ -370,10 +370,13 @@ class NetworkFrames:
         # 4. calendar DataFrame: service_id, weekday (0..6)
         cal_rows = []
         calendar_obj = getattr(network, "calendar", None)
-        if calendar_obj is not None and hasattr(calendar_obj, "days"):
-            for s_id, days in calendar_obj.days.items():
-                for d in days:
-                    cal_rows.append({"service_id": s_id, "weekday": int(d)})
+        if hasattr(calendar_obj, "is_active"):
+            # ServiceCalendar: service_id, якого немає в calendar.txt, діє щодня
+            unique_services = set(self.trips["service_id"]) if not self.trips.empty else set()
+            for s_id in unique_services:
+                for d in range(7):
+                    if calendar_obj.is_active(s_id, d):
+                        cal_rows.append({"service_id": s_id, "weekday": d})
         elif isinstance(calendar_obj, dict):
             for s_id, days in calendar_obj.items():
                 for d in days:
