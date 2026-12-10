@@ -14,6 +14,12 @@ from src.citymove.core import (
     network_diameter,
     average_shortest_path_length,
     calculate_network_metrics,
+    build_adjacency_matrix,
+    build_travel_time_matrix,
+    floyd_warshall,
+    floyd_warshall_matrix,
+    all_pairs_dijkstra,
+    compare_floyd_warshall_vs_dijkstra,
     TransportRouter,
 )
 from src.citymove.domain import (
@@ -25,12 +31,6 @@ from src.citymove.domain import (
     StopNotFoundError,
     RouteNotFoundError,
     DisconnectedNetworkError,
-)
-
-from citymove.core import (
-    build_adjacency_matrix,
-    build_travel_time_matrix,
-    generate_transfer_benchmark_network,
 )
 
 def make_network(trips: list[tuple[str, list[tuple[str, int, int]]]]) -> Network:
@@ -401,6 +401,57 @@ class TestNumpyMatrices(unittest.TestCase):
         # Крім діагоналі — все inf
         self.assertTrue(np.isinf(row[np.arange(len(row)) != iso]).all())
         self.assertTrue(np.isinf(col[np.arange(len(col)) != iso]).all())
+
+class TestFloydWarshallAndComparison(unittest.TestCase):
+    """Тести для векторизованого Флойда–Воршелла та порівняння з Дейкстрою."""
+
+    def test_floyd_warshall_known_shortest_paths(self) -> None:
+        """Перевіряє транзитні найкоротші шляхи на мережі з пересадками."""
+        net = generate_transfer_benchmark_network()
+        idx, dist = floyd_warshall(net)
+
+        # A->B (8) + B->D (8) = 16; A->B (8) + B->C (10) = 18
+        self.assertEqual(dist[idx["A"], idx["D"]], 16.0)
+        self.assertEqual(dist[idx["A"], idx["C"]], 18.0)
+        self.assertEqual(dist[idx["A"], idx["A"]], 0.0)
+        self.assertTrue(np.isinf(dist[idx["A"], idx["ISO"]]))
+
+    def test_floyd_warshall_matches_all_pairs_dijkstra(self) -> None:
+        """Матриці Флойда–Воршелла та багаторазової Дейкстри мають збігатися."""
+        for net in (generate_transfer_benchmark_network(), generate_radial_ring_network()):
+            _, fw_dist = floyd_warshall(net)
+            _, dj_dist = all_pairs_dijkstra(net)
+            self.assertTrue(np.array_equal(np.isinf(fw_dist), np.isinf(dj_dist)))
+            finite = np.isfinite(fw_dist)
+            self.assertTrue(np.allclose(fw_dist[finite], dj_dist[finite]))
+
+    def test_compare_floyd_warshall_vs_dijkstra_metrics(self) -> None:
+        """Перевіряє структуру та валідність звіту порівняння."""
+        net = generate_radial_ring_network()
+        stats = compare_floyd_warshall_vs_dijkstra(net)
+
+        self.assertEqual(stats["stops_count"], 5)
+        self.assertTrue(stats["matrices_match"])
+        self.assertEqual(stats["max_diff"], 0.0)
+        self.assertGreaterEqual(stats["fw_time_sec"], 0.0)
+        self.assertGreaterEqual(stats["dijkstra_time_sec"], 0.0)
+
+    def test_floyd_warshall_edge_and_invalid_inputs(self) -> None:
+        """Межові та помилкові випадки: порожня мережа, 1 вузол, неквадратна і < 0."""
+        _, empty_dist = floyd_warshall(Network())
+        self.assertEqual(empty_dist.shape, (0, 0))
+
+        single_net = Network()
+        single_net.add_node(Stop("S1", "Одна", 50.0, 30.0))
+        _, single_dist = floyd_warshall(single_net)
+        self.assertEqual(single_dist.shape, (1, 1))
+        self.assertEqual(single_dist[0, 0], 0.0)
+
+        with self.assertRaises(ValueError):
+            floyd_warshall_matrix(np.zeros((2, 3), dtype=np.float64))
+
+        with self.assertRaises(ValueError):
+            floyd_warshall_matrix(np.array([[0.0, -5.0], [np.inf, 0.0]]))
 
 
 if __name__ == '__main__':
