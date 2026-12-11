@@ -164,13 +164,8 @@ def route_headways(trips: list[Trip], service_ids: set[str] = None, max_gap: int
     return gaps
 #===========================================================================================================================
 def plot_headway_histogram(headways: list[int], bin_size: int = 5) -> Figure:
-    """Графік 1: гістограма розподілу інтервалів руху"""
-    if not headways:
-        raise ValueError("Немає інтервалів для побудови гістограми")
-    fig, ax = new_axes("Розподіл інтервалів руху", "Інтервал між рейсами, хв", "Кількість інтервалів")
-    ax.hist(headways, bins=range(0, max(headways) + bin_size, bin_size), color=PRIMARY_COLOR,
-            edgecolor=BACKGROUND, linewidth=2)
-    return fig
+    """Графік 1: гістограма розподілу інтервалів руху (обгортка над HeadwayHistogramChart)"""
+    return HeadwayHistogramChart(headways, bin_size).build()
 #===========================================================================================================================
 
 
@@ -191,15 +186,8 @@ def busiest_stops(network: Network, top: int = 10) -> list[tuple[str, int]]:
     return sorted(counts.items(), key=lambda item: item[1], reverse=True)[:top]
 #===========================================================================================================================
 def plot_busiest_stops(stops: list[tuple[str, int]]) -> Figure:
-    """Графік 2: стовпчикова діаграма Top-N найзавантаженіших зупинок (найбільша — зверху)"""
-    if not stops:
-        raise ValueError("Немає зупинок для побудови діаграми")
-    fig, ax = new_axes(f"Top-{len(stops)} найзавантаженіших зупинок", "Кількість з'єднань")
-    bars = ax.barh([name for name, _ in stops][::-1], [count for _, count in stops][::-1], color=PRIMARY_COLOR)
-    ax.bar_label(bars, padding=4)
-    ax.grid(axis="y", visible=False)
-    fig.tight_layout()  # щоб довгі назви зупинок не обрізались
-    return fig
+    """Графік 2: стовпчикова діаграма Top-N найзавантаженіших зупинок (обгортка над BusiestStopsChart)"""
+    return BusiestStopsChart(stops).build()
 #===========================================================================================================================
 
 
@@ -506,7 +494,7 @@ class TimeSpaceChart(BaseChart):
         self.service_ids = service_ids
         self.max_trips = max_trips
         self.title = f"Часово-просторова діаграма маршруту {route_id}"
-        self.xlabel = "Час доби"
+        self.xlabel = "Час доби, ГГ:ХХ"
         self.ylabel = "Зупинка маршруту"
 
     def _validate(self) -> None:
@@ -564,6 +552,47 @@ class TimeSpaceChart(BaseChart):
         ax.set_yticks(ticks_df["seq"])
         ax.set_yticklabels(ticks_df["name"])
         fig.tight_layout()
+
+#===========================================================================================================================
+class HeadwayHistogramChart(BaseChart):
+    """Графік 1: гістограма розподілу інтервалів руху."""
+    title, xlabel, ylabel = "Розподіл інтервалів руху", "Інтервал між рейсами, хв", "Кількість інтервалів, шт"
+
+    def __init__(self, values: list[int], bin_size: int = 5) -> None:
+        self.values = values
+        self.bin_size = bin_size
+
+    def _validate(self) -> None:
+        if not self.values:
+            raise ValueError("Немає інтервалів для побудови гістограми")
+
+    def _prepare_data(self) -> list[int]:
+        return self.values
+
+    def _draw(self, fig: Figure, ax, data: list[int]) -> None:
+        ax.hist(data, bins=range(0, max(data) + self.bin_size, self.bin_size), color=PRIMARY_COLOR,
+                edgecolor=BACKGROUND, linewidth=2)
+
+#===========================================================================================================================
+class BusiestStopsChart(BaseChart):
+    """Графік 2: стовпчикова діаграма Top-N найзавантаженіших зупинок (найбільша — зверху)."""
+    xlabel = "Кількість з'єднань, шт"
+
+    def __init__(self, stops: list[tuple[str, int]]) -> None:
+        self.stops = stops
+        self.title = f"Top-{len(stops)} найзавантаженіших зупинок"
+
+    def _validate(self) -> None:
+        if not self.stops:
+            raise ValueError("Немає зупинок для побудови діаграми")
+
+    def _prepare_data(self) -> list[tuple[str, int]]:
+        return self.stops[::-1]
+
+    def _draw(self, fig: Figure, ax, data: list[tuple[str, int]]) -> None:
+        bars = ax.barh([name for name, _ in data], [count for _, count in data], color=PRIMARY_COLOR)
+        ax.bar_label(bars, padding=4)
+        ax.grid(axis="y", visible=False)
 
 #===========================================================================================================================
 def plot_time_space_diagram(frames: NetworkFrames, route_id: str, service_ids: set[str] | None = None, max_trips: int = 30,) -> Figure:
@@ -629,8 +658,8 @@ class TravelTimeHeatmapChart(BaseChart):
         self.time_0 = time_0
         self.penalty = penalty
         self.title = f"Теплокарта часу доїзду від зупинки ({_format_minutes_hhmm(time_0)})"
-        self.xlabel = "Довгота (lon)"
-        self.ylabel = "Широта (lat)"
+        self.xlabel = "Довгота, °"
+        self.ylabel = "Широта, °"
 
     def _validate(self) -> None:
         if self.frames.stops.empty:
@@ -779,8 +808,8 @@ def plot_scenario_hourly_comparison(
 
     fig, ax = new_axes(
         "Погодинна інтенсивність руху: будні vs вихідні",
-        "Година доби",
-        "Кількість відправлень",
+        "Година доби, ГГ:00",
+        "Кількість відправлень, рейсів/год",
     )
     ax.plot(
         hours, wd_counts.values, marker="o", linewidth=2.2,
@@ -795,3 +824,13 @@ def plot_scenario_hourly_comparison(
     add_legend(ax)
     fig.tight_layout()
     return fig
+
+
+#===========================================================================================================================
+# Реєстр усіх типів графіків для ноутбука, CLI і експорту PNG: ключ -> клас-нащадок BaseChart
+CHARTS: dict[str, type[BaseChart]] = {
+    "headways": HeadwayHistogramChart,
+    "busiest": BusiestStopsChart,
+    "timespace": TimeSpaceChart,
+    "heatmap": TravelTimeHeatmapChart,
+}
