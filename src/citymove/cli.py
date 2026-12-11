@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .core import TransportRouter, find_journey
 from .dataio import EXPORTERS, export_network, load_network, validate_feed
-from .domain import Network, NetworkError, StopNotFoundError
+from .domain import Network, NetworkError, StopNotFoundError, ScheduleError, hhmm_to_minutes, minutes_to_hhmm
 from .infra import logger, timed, log_call, load_config
 
 # параметри за замовчуванням беремо з config.json у корені репозиторію (не залежить від поточної папки)
@@ -14,20 +14,14 @@ DEFAULT_PENALTY = float(CONFIG.get("transfer_penalty_min", 5))
 
 
 def parse_time(value: str) -> float:
-    """перетворює час 'HH:MM' на хвилини від опівночі (для argparse type=)"""
+    """Адаптер спільного парсера для argparse."""
     try:
-        hours, minutes = map(int, value.split(":"))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"невірний формат часу '{value}', очікується HH:MM") from None
-    if hours < 0 or not 0 <= minutes < 60:
-        raise argparse.ArgumentTypeError(f"невірний час '{value}'")
-    return float(hours * 60 + minutes)
+        return float(hhmm_to_minutes(value))
+    except ScheduleError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
-def format_time(minutes: float) -> str:
-    """хвилини від опівночі -> 'HH:MM' (години можуть бути >= 24 для рейсів після опівночі)"""
-    total = int(round(minutes))
-    return f"{total // 60:02d}:{total % 60:02d}"
+format_time = minutes_to_hhmm
 
 
 def resolve_stop(network: Network, query: str) -> str:
@@ -81,6 +75,8 @@ def create_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PENALTY,
         help=f"штраф за пересадку у хвилинах (за замовчуванням {DEFAULT_PENALTY})"
         )
+    route_parser.add_argument("--walk", action="store_true",
+                              help="дозволити пішохідні переходи за налаштуваннями config.json")
 
     # підкоманда stats
     stats_parser = subparsers.add_parser(
@@ -142,7 +138,12 @@ def handle_route(args: argparse.Namespace) -> int:
     end = resolve_stop(network, args.to_stop)
     logger.info(f"Пошук шляху: {start} -> {end} о {format_time(args.time)}")
 
-    journey = find_journey(network, start, end, args.time, args.penalty)
+    if getattr(args, "walk", False):
+        journey = find_journey(network, start, end, args.time, args.penalty,
+                               max_walk_m=float(CONFIG.get("max_walking_distance_m", 400)),
+                               walk_kmh=float(CONFIG.get("walking_speed_kmh", 4.5)))
+    else:
+        journey = find_journey(network, start, end, args.time, args.penalty)
     print_route_info(network, journey, args.time)
     return 0
 
@@ -205,8 +206,11 @@ def print_route_info(network: Network, journey, time_0: float) -> None:
 
     print("\n--- ЗНАЙДЕНИЙ МАРШРУТ ---")
     for step, (trip_id, frm, to, dep, arr) in enumerate(journey.legs, start=1):
-        route = network.trips[trip_id].route
-        print(f"  {step}. {route.transport.name()} №{route.short_name}: "
+        title = "Пішки"
+        if trip_id is not None:
+            route = network.trips[trip_id].route
+            title = f"{route.transport.name()} №{route.short_name}"
+        print(f"  {step}. {title}: "
               f"{network.stops[frm].name} ({format_time(dep)}) -> {network.stops[to].name} ({format_time(arr)})")
     print(f"Відправлення:    {format_time(time_0)}")
     print(f"Прибуття:        {format_time(journey.arrival)}")

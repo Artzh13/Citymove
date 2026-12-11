@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock
 
 from src.citymove.domain import Bus, Network, Route, Stop, Tram, Trip
+from tests.factories import make_walking_transfer_network
 from src.citymove.ui import JOURNEY_COLOR, MainWindow, NetworkCanvas, compute_trip_position, SimulationClock, Paused, Playing, positions_at
 
 
@@ -253,6 +254,19 @@ class TestNetworkCanvas(unittest.TestCase):
             self.assertIn("Пересадок: 1", panel_text)
             self.assertIn("№10", panel_text)
             self.assertIn("№3", panel_text)
+        finally:
+            app.destroy()
+
+    def test_walking_leg_is_drawn_as_dashes_and_shown_in_details(self) -> None:
+        app = MainWindow(network=make_walking_transfer_network(), max_walk_m=200)
+        app.withdraw()
+        try:
+            app.canvas.select_stop("A")
+            journey = app.canvas.select_stop("D")
+            self.assertEqual(journey.transfers, 1)
+            item, = app.canvas.find_withtag("journey_leg_1")
+            self.assertTrue(app.canvas.itemcget(item, "dash"))
+            self.assertIn("Пішки", app.info_text.get("1.0", tk.END))
         finally:
             app.destroy()
 

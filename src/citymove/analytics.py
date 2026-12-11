@@ -1,13 +1,13 @@
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
-from .domain import Stop, Trip, Route, StopNotFoundError, Bus, Network
+from .domain import Stop, Trip, Route, StopNotFoundError, Bus, Network, minutes_to_hhmm
 
 import heapq
 from abc import ABC, abstractmethod
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter
-from .core import INF, build_graph
+from .core import INF, build_graph, distance_matrix
 
 #===========================================================================================================================
 def stop_info_table(stop: Stop, routes: list[str] = None) -> str:
@@ -85,9 +85,7 @@ def departure_board_table(stop_query: str, trips: list) -> str:
         lines.append(f"| {'Рейсів на сьогодні більше немає':^{width - 4}} |")
     else:
         for dep_min, trip, dest_str in matching_trips:
-            hours = (dep_min // 60) % 24
-            minutes = dep_min % 60
-            time_str = f"{hours:02d}:{minutes:02d}:00"
+            time_str = minutes_to_hhmm(dep_min) + ":00"
 
             route_str = trip.route.short_name
             type_str = trip.route.transport.name()
@@ -280,8 +278,8 @@ def route_summary_table(route: Route, trips: list[Trip]) -> str:
     ]
     
     if route_trips:
-        first_dep = f"{route_trips[0].start_time // 60:02d}:{route_trips[0].start_time % 60:02d}"
-        last_dep = f"{route_trips[-1].start_time // 60:02d}:{route_trips[-1].start_time % 60:02d}"
+        first_dep = minutes_to_hhmm(route_trips[0].start_time)
+        last_dep = minutes_to_hhmm(route_trips[-1].start_time)
         intervals = [b.start_time - a.start_time for a, b in zip(route_trips, route_trips[1:])]
         avg_int = f"{sum(intervals) / len(intervals):.1f} хв" if intervals else "—"
         lines.append(f"| {'Перший рейс:':<25} {first_dep:<35} |")
@@ -477,10 +475,7 @@ class BaseChart(ABC):
 #===========================================================================================================================
 def _format_minutes_hhmm(minutes: float, _pos: int = 0) -> str:
     """Форматує хвилини від опівночі у вигляд ГГ:ХХ для підписів осі часу."""
-    total = int(round(minutes))
-    hours = (total // 60) % 24
-    mins = total % 60
-    return f"{hours:02d}:{mins:02d}"
+    return minutes_to_hhmm(minutes)
 
 #===========================================================================================================================
 class TimeSpaceChart(BaseChart):
@@ -652,11 +647,13 @@ class TravelTimeHeatmapChart(BaseChart):
     """
     Графік 4: Геопросторова теплокарта (Heatmap) часу доїзду від центру міста.
     """
-    def __init__(self, frames: NetworkFrames, center_stop_id: str,time_0: float = 480.0,penalty: float = 5.0,) -> None:
+    def __init__(self, frames: NetworkFrames, center_stop_id: str, time_0: float = 480.0,
+                 penalty: float = 5.0, *, max_walk_m: float | None = None) -> None:
         self.frames = frames
         self.center_stop_id = center_stop_id
         self.time_0 = time_0
         self.penalty = penalty
+        self.max_walk_m = max_walk_m
         self.title = f"Теплокарта часу доїзду від зупинки ({_format_minutes_hhmm(time_0)})"
         self.xlabel = "Довгота, °"
         self.ylabel = "Широта, °"
@@ -668,8 +665,19 @@ class TravelTimeHeatmapChart(BaseChart):
             raise StopNotFoundError(self.center_stop_id)
         
     def _prepare_data(self) -> pd.DataFrame:
-        df = travel_times_from_center(self.frames.network,self.center_stop_id,time_0=self.time_0,penalty=self.penalty,)
-        center_name = self.frames.network.stops[self.center_stop_id].name
+        network = self.frames.network
+        center_name = network.stops[self.center_stop_id].name
+        if self.max_walk_m is not None:
+            indices, distances = distance_matrix(network, max_walk_m=self.max_walk_m)
+            row = distances[indices[self.center_stop_id]]
+            self.title = f"Теплокарта від «{center_name}» без часу очікування"
+            return pd.DataFrame([
+                {"stop_id": sid, "name": stop.name, "lat": stop.lat, "lon": stop.lon,
+                 "travel_min": row[indices[sid]]}
+                for sid, stop in network.stops.items()
+            ]).replace({"travel_min": {float("inf"): float("nan")}})
+        df = travel_times_from_center(network, self.center_stop_id, time_0=self.time_0,
+                                      penalty=self.penalty)
         self.title = f"Теплокарта часу доїзду від «{center_name}» (старт {_format_minutes_hhmm(self.time_0)})"
         return df
     
@@ -719,9 +727,11 @@ class TravelTimeHeatmapChart(BaseChart):
         fig.tight_layout()
 
 #===========================================================================================================================
-def plot_travel_time_heatmap(frames: NetworkFrames, center_stop_id: str, time_0: float = 480.0, penalty: float = 5.0,) -> Figure:
+def plot_travel_time_heatmap(frames: NetworkFrames, center_stop_id: str, time_0: float = 480.0,
+                             penalty: float = 5.0, *, max_walk_m: float | None = None) -> Figure:
     """Графік 4: будує теплокарту часу доїзду від заданої центральної зупинки."""
-    return TravelTimeHeatmapChart(frames, center_stop_id, time_0=time_0, penalty=penalty).build()
+    return TravelTimeHeatmapChart(frames, center_stop_id, time_0=time_0, penalty=penalty,
+                                  max_walk_m=max_walk_m).build()
 
 #===========================================================================================================================
 

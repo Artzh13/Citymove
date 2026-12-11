@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
-from .core import Journey, find_journey
+from .core import Journey, TransportRouter
 from .domain import Network, NetworkError, Route, Stop, Trip
 
 # Палітра кольорів та стилів транспорту (сучасна, контрастна)
@@ -350,6 +350,9 @@ class NetworkCanvas(tk.Canvas):
         width: int = 850,
         height: int = 650,
         bg: str = CANVAS_BG,
+        *,
+        max_walk_m: float = 0,
+        walk_kmh: float = 4.5,
         **kwargs: Any,
     ) -> None:
         """
@@ -365,6 +368,9 @@ class NetworkCanvas(tk.Canvas):
         self.width = width
         self.height = height
         self.network: Network | None = network
+        self._router: TransportRouter | None = None
+        self._max_walk_m = max_walk_m
+        self._walk_kmh = walk_kmh
 
         self.padding: float = 35.0
         self.scale: float = 1.0
@@ -443,6 +449,7 @@ class NetworkCanvas(tk.Canvas):
         :param network: об'єкт Network.
         """
         self.network = network
+        self._router = TransportRouter(network, max_walk_m=self._max_walk_m, walk_kmh=self._walk_kmh)
         self.selected_stop_id = None
         self.hovered_stop_id = None
         self.origin_stop_id = None
@@ -693,6 +700,7 @@ class NetworkCanvas(tk.Canvas):
                         width=5.5,
                         capstyle=tk.ROUND,
                         joinstyle=tk.ROUND,
+                        dash=(6, 4) if trip_id is None else (),
                         tags=("journey", "journey_leg", f"journey_leg_{leg_idx}"),
                     )
 
@@ -1019,12 +1027,12 @@ class NetworkCanvas(tk.Canvas):
             self._drag_start_y = float(event.y)
             self.pan(dx, dy)
 
-    def _extract_leg_coords(self, trip_id: str, frm_id: str, to_id: str) -> list[float]:
+    def _extract_leg_coords(self, trip_id: str | None, frm_id: str, to_id: str) -> list[float]:
         """Повертає екранні координати послідовності зупинок для ділянки рейсу."""
         if not self.network:
             return []
         stop_ids = [frm_id, to_id]
-        trip = self.network.trips.get(trip_id)
+        trip = self.network.trips.get(trip_id) if trip_id is not None else None
         if trip:
             seq = [sid for sid, _arr, _dep in trip.stop_times]
             if frm_id in seq:
@@ -1059,7 +1067,10 @@ class NetworkCanvas(tk.Canvas):
             dep = self.departure_time if departure_time is None else departure_time
             pen = self.transfer_penalty if penalty is None else penalty
             try:
-                self.current_journey = find_journey(self.network, origin_id, dest_id, dep, pen)
+                if self._router is None or self._router.network is not self.network:
+                    self._router = TransportRouter(self.network, max_walk_m=self._max_walk_m,
+                                                   walk_kmh=self._walk_kmh)
+                self.current_journey = self._router.journey(origin_id, dest_id, dep, pen)
             except (NetworkError, ValueError) as exc:
                 self.route_error = str(exc)
 
@@ -1139,7 +1150,8 @@ class NetworkCanvas(tk.Canvas):
 class MainWindow(tk.Tk):
     """Головне графічне вікно застосунку CityMove."""
 
-    def __init__(self, network: Network | None = None) -> None:
+    def __init__(self, network: Network | None = None, *, max_walk_m: float = 0,
+                 walk_kmh: float = 4.5) -> None:
         super().__init__()
         self.title("CityMove — Карта міської транспортної мережі")
         self.geometry("1050x720")
@@ -1147,7 +1159,8 @@ class MainWindow(tk.Tk):
 
         # Контейнер для полотна та бічної панелі деталей
         main_container = ttk.Frame(self)
-        self.canvas = NetworkCanvas(main_container, network=network)
+        self.canvas = NetworkCanvas(main_container, network=network, max_walk_m=max_walk_m,
+                                    walk_kmh=walk_kmh)
         self.canvas.on_stop_hover = self._on_stop_hover
         self.canvas.on_stop_select = self._on_stop_select
         self.canvas.on_journey_change = self._on_journey_change
@@ -1459,11 +1472,12 @@ class MainWindow(tk.Tk):
         # Обчислюємо час безпосередньо в транспорті
         ride_time = sum(
             arr - dep
-            for _, _, _, dep, arr in journey.legs
+            for trip_id, _, _, dep, arr in journey.legs if trip_id is not None
         )
+        walk_time = sum(arr - dep for trip_id, _, _, dep, arr in journey.legs if trip_id is None)
 
         # Обчислюємо час очікування з урахуванням пересадок
-        wait_time = dur - ride_time
+        wait_time = dur - ride_time - walk_time
 
         lines = [
             f"🟢 Звідки: {orig_name}\n",
@@ -1473,17 +1487,18 @@ class MainWindow(tk.Tk):
             f"Прибуття: {self._format_minutes(journey.arrival)}\n\n",
             f"Очікування: {wait_time:.0f} хв\n",
             f"Час у транспорті: {ride_time:.0f} хв\n",
+            *([f"Час пішки: {walk_time:.0f} хв\n"] if walk_time else []),
             f"Загальний час: {dur:.0f} хв\n",
             f"Пересадок: {journey.transfers}\n\n",
             "Ділянки поїздки:\n",
         ]
         for idx, (trip_id, frm, to, dep, arr) in enumerate(journey.legs, 1):
-            trip = self.canvas.network.trips.get(trip_id)
+            trip = self.canvas.network.trips.get(trip_id) if trip_id is not None else None
             if trip:
                 r = trip.route
                 title = f"{r.transport.name()} №{r.short_name}"
             else:
-                title = trip_id
+                title = trip_id if trip_id is not None else "Пішки"
             frm_n = self.canvas.network.stops[frm].name if frm in self.canvas.network.stops else frm
             to_n = self.canvas.network.stops[to].name if to in self.canvas.network.stops else to
             lines.append(
@@ -1499,5 +1514,11 @@ class MainWindow(tk.Tk):
 
 def run_gui(network: Network | None = None) -> None:
     """Запускає головне вікно графічного інтерфейсу."""
-    app = MainWindow(network=network)
+    from pathlib import Path
+
+    from .infra import load_config
+
+    config = load_config(Path(__file__).resolve().parents[2] / "config.json")
+    app = MainWindow(network=network, max_walk_m=float(config.get("max_walking_distance_m", 400)),
+                     walk_kmh=float(config.get("walking_speed_kmh", 4.5)))
     app.mainloop()
