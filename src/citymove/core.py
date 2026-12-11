@@ -124,7 +124,7 @@ def find_journey(network: domain.Network, start_stop_id: str, end_stop_id: str,
 
     stop_to_idx, M, graph = build_graph(network, weekday)
     if start_stop_id not in stop_to_idx or end_stop_id not in stop_to_idx:
-        raise domain.StopNotFoundError("Одна з зупинок не знайдена в мережі.")
+        raise domain.StopNotFoundError(start_stop_id if start_stop_id not in network.stops else end_stop_id)
 
     idx_to_stop = list(stop_to_idx)
     trip_ids = list(network.trips)
@@ -159,7 +159,7 @@ def find_journey(network: domain.Network, start_stop_id: str, end_stop_id: str,
                 parent[state] = ((stop, trip), dep_time, arrive)
                 heapq.heappush(queue, (new_cost, arrive, nxt, trip_idx))
 
-    raise domain.RouteNotFoundError(start_stop_id, end_stop_id)
+    raise domain.PathNotFoundError(start_stop_id, end_stop_id)
 
 
 def _build_journey(parent: dict[State, tuple[State, float, float]], state: State,
@@ -497,25 +497,25 @@ def generate_radial_ring_network() -> domain.Network:
         ("R3", "Peripheral 3", 1.0, 0.0),
         ("R4", "Peripheral 4", 0.5, -0.5),
     ]:
-        net.stops[sid] = domain.Stop(sid, name, lat, lon)
+        net.add_node(domain.Stop(sid, name, lat, lon))
 
     # Радіальні маршрути C‑Ri
     for i, rid in enumerate(["R1", "R2", "R3", "R4"], start=1):
         route_id = f"radial{i}"
         route = domain.Route(route_id, f"Radial {i}", domain.Bus(), ["C", rid])
-        net.routes[route_id] = route
+        net.add_route(route)
         trip_id = f"t_radial{i}"
-        net.trips[trip_id] = domain.Trip(
+        net.add_trip(domain.Trip(
             trip_id, route, 600, "weekday", [
                 ("C", 600, 600),
                 (rid, 605 if rid != "R3" else 610, 605 if rid != "R3" else 610),
             ]
-        )
+        ))
 
     # Ring route R1‑R2‑R3‑R4‑R1
     ring_route = domain.Route("ring", "Ring", domain.Bus(), ["R1", "R2", "R3", "R4", "R1"])
-    net.routes["ring"] = ring_route
-    net.trips["t_ring"] = domain.Trip(
+    net.add_route(ring_route)
+    net.add_trip(domain.Trip(
         "t_ring", ring_route, 610, "weekday", [
             ("R1", 610, 610),
             ("R2", 615, 615),
@@ -523,7 +523,7 @@ def generate_radial_ring_network() -> domain.Network:
             ("R4", 625, 625),
             ("R1", 630, 630),
         ]
-    )
+    ))
     return net
 
 def verify_synthetic_network() -> dict[str, bool]:
@@ -556,31 +556,31 @@ def generate_transfer_benchmark_network() -> domain.Network:
     """
     net = domain.Network(transfer_time=2)
     for sid, name in [("A", "Старт"), ("B", "Пересадка"), ("C", "Проміжна"), ("D", "Фініш"), ("ISO", "Ізольована")]:
-        net.stops[sid] = domain.Stop(sid, name, 0.0, 0.0)
+        net.add_node(domain.Stop(sid, name, 0.0, 0.0))
 
     # 1. Прямий маршрут A -> B -> C -> D
     r_direct = domain.Route("r_direct", "Direct Bus", domain.Bus(), ["A", "B", "C", "D"])
-    net.routes["r_direct"] = r_direct
-    net.trips["t_direct"] = domain.Trip(
+    net.add_route(r_direct)
+    net.add_trip(domain.Trip(
         "t_direct", r_direct, 600, "daily",
         [("A", 600, 600), ("B", 610, 610), ("C", 620, 620), ("D", 630, 630)],
-    )
+    ))
 
     # 2. Експрес 1: A -> B
     r_exp1 = domain.Route("r_exp1", "Express 1", domain.Bus(), ["A", "B"])
-    net.routes["r_exp1"] = r_exp1
-    net.trips["t_exp1"] = domain.Trip(
+    net.add_route(r_exp1)
+    net.add_trip(domain.Trip(
         "t_exp1", r_exp1, 600, "daily",
         [("A", 600, 600), ("B", 608, 608)],
-    )
+    ))
 
     # 3. Експрес 2: B -> D
     r_exp2 = domain.Route("r_exp2", "Express 2", domain.Bus(), ["B", "D"])
-    net.routes["r_exp2"] = r_exp2
-    net.trips["t_exp2"] = domain.Trip(
+    net.add_route(r_exp2)
+    net.add_trip(domain.Trip(
         "t_exp2", r_exp2, 610, "daily",
         [("B", 610, 610), ("D", 618, 618)],
-    )
+    ))
 
     return net
 

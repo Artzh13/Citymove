@@ -465,5 +465,62 @@ class TestSerializationAndFactory(unittest.TestCase):
         self.assertIs(cloned.routes["r1"].transport, net.routes["r1"].transport)
 
 
+class TestWeek8API(unittest.TestCase):
+    """Перевірки остаточного API та індексу маршрутів."""
+
+    def test_named_tuples(self):
+        from src.citymove.domain import Edge, StopTime
+        self.assertEqual(Edge("B", 480, 10, "t1"), ("B", 480, 10, "t1"))
+        self.assertEqual(Edge("B", 480, 10, "t1").departure, 480)
+        self.assertEqual(StopTime("A", 479, 480), ("A", 479, 480))
+
+    def test_time_functions(self):
+        from src.citymove.domain import gtfs_to_minutes, hhmm_to_minutes, minutes_to_hhmm
+        self.assertEqual(minutes_to_hhmm(1510), "25:10")
+        self.assertEqual(gtfs_to_minutes("25:10:59"), 1510)
+        self.assertEqual(hhmm_to_minutes("25:10"), 1510)
+        for bad in ("9", "09:60", "-1:00"):
+            with self.subTest(bad=bad), self.assertRaises(ScheduleError):
+                hhmm_to_minutes(bad)
+        with self.assertRaises(ScheduleError):
+            gtfs_to_minutes("08:30:60")
+
+    def test_route_index_and_removal(self):
+        from src.citymove.domain import Edge, StopTime
+        net = Network()
+        self.assertEqual(net.timezone, "UTC")
+        for sid in ("A", "B", "C"):
+            net.add_node(Stop(sid, sid, 0, 0))
+        route = Route("r", "1", Bus(), ["A", "B"])
+        net.add_route(route)
+        self.assertEqual(len(route), 2)
+        trip = Trip("t", route, 480, "daily", [("C", 480, 480), ("A", 490, 490)])
+        net.add_trip(trip)
+        self.assertIsInstance(trip.stop_times[0], StopTime)
+        self.assertIsInstance(net.edges["C"][0], Edge)
+        self.assertEqual(net.routes_at("C"), [route])
+        self.assertEqual(net.routes_at("B"), [])
+        with self.assertRaises(StopNotFoundError):
+            net.routes_at("missing")
+        net.remove_node("C")
+        self.assertEqual(net.routes_at("A"), [])
+        self.assertNotIn("C", net._routes_by_stop)
+
+    def test_exception_contract(self):
+        from src.citymove.domain import RouteNotFoundError, PathNotFoundError
+        self.assertEqual(RouteNotFoundError("r").route_id, "r")
+        exc = PathNotFoundError("A", "B")
+        self.assertIsInstance(exc, RouteNotFoundError)
+        self.assertEqual((exc.from_stop, exc.to_stop), ("A", "B"))
+
+    def test_public_api(self):
+        from src.citymove import domain
+        from src.citymove.domain.entities import Stop as EntityStop
+        self.assertIs(domain.Stop, EntityStop)
+        for name in ("StopTime", "Edge", "PathNotFoundError", "minutes_to_hhmm"):
+            self.assertIn(name, domain.__all__)
+            self.assertTrue(hasattr(domain, name))
+
+
 if __name__ == '__main__':
     unittest.main()
