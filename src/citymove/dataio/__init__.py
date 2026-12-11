@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..domain import (
     Bus, Metro, Network, Route, ScheduleError, ServiceCalendar, Stop, Tram, TransportUnit, Trip,
-    Trolleybus, StopNotFoundError, RouteNotFoundError,
+    Trolleybus, StopNotFoundError, RouteNotFoundError, gtfs_to_minutes,
 )
 
 Schedule = list[tuple[str, int, int]]
@@ -127,19 +127,7 @@ def open_feed(source: 'str | Path | GtfsFeed') -> Iterator[GtfsFeed]:
             yield feed
 
 
-def time_to_minutes(time_str: str) -> int:
-    """
-    Перетворює GTFS-час «HH:MM:SS» на хвилини від опівночі.
-    Години можуть бути більшими за 24 (рейси після опівночі, напр. «25:10:00» -> 1510).
-    :param time_str: час у форматі «HH:MM:SS»
-    :return: кількість хвилин від опівночі (секунди відкидаються)
-    :raises ScheduleError: якщо формат часу некоректний
-    """
-    try:
-        hours, minutes, _seconds = map(int, time_str.strip().split(':'))
-    except ValueError:
-        raise ScheduleError(f"Некоректний час у розкладі: '{time_str}'") from None
-    return hours * 60 + minutes
+time_to_minutes = gtfs_to_minutes
 
 
 def make_transport(route_type: str) -> TransportUnit:
@@ -257,20 +245,12 @@ def build_network(stops: dict[str, Stop], routes: dict[str, Route],
              кожен список ребер відсортовано за часом відправлення
     """
     network = Network(transfer_time)
-    network.stops = stops
-    network.routes = routes
-    network.trips = trips
-
+    for stop in stops.values():
+        network.add_node(stop)
+    for route in routes.values():
+        network.add_route(route)
     for trip in trips.values():
-        schedule = trip.stop_times
-        for current, following in zip(schedule, schedule[1:]):
-            from_stop, _, departure = current
-            to_stop, arrival, _ = following
-            edge = (to_stop, departure, arrival - departure, trip.trip_id)
-            network.edges.setdefault(from_stop, []).append(edge)
-
-    for edges in network.edges.values():
-        edges.sort(key=lambda edge: edge[1])
+        network.add_trip(trip)
 
     return network
 
@@ -562,7 +542,7 @@ def _check_feed(feed: GtfsFeed, strict: bool) -> FeedValidationReport:
             msg = f"Маршрут '{missing}' з trips.txt не знайдено у routes.txt"
             report.add_error(msg)
             if strict:
-                raise RouteNotFoundError(msg)
+                raise RouteNotFoundError(missing)
 
     #валідація розкладу (stop_times.txt): зв'язок зі stops, trips та валідність часу
     missing_stops: set[str] = set()
@@ -603,7 +583,7 @@ def _check_feed(feed: GtfsFeed, strict: bool) -> FeedValidationReport:
         msg = f"Зупинку '{missing}' зі stop_times.txt не знайдено у stops.txt"
         report.add_error(msg)
         if strict:
-            raise StopNotFoundError(msg)
+            raise StopNotFoundError(missing)
 
     for missing in sorted(missing_trips):
         msg = f"Рейс '{missing}' зі stop_times.txt не знайдено у trips.txt"
@@ -694,7 +674,7 @@ def load_network(
         try:
             cached = load_network_cache(cache_path)
             # кеш, збережений до появи календаря, не підходить — перебудовуємо
-            if getattr(cached, 'calendar', None) is not None:
+            if getattr(cached, 'calendar', None) is not None and hasattr(cached, '_routes_by_stop'):
                 return cached
         except Exception:
             # Якщо файл кешу пошкоджено, відкатуємося до стандартного завантаження

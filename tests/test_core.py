@@ -44,6 +44,7 @@ from src.citymove.domain import (
     Trip,
     Network,
     StopNotFoundError,
+    PathNotFoundError,
     RouteNotFoundError,
     DisconnectedNetworkError,
     ServiceCalendar,
@@ -139,10 +140,11 @@ class TestCore(unittest.TestCase):
             shortest_path_from(net, "Z", "A", 600.0)
 
     def test_route_not_found(self):
-        """Немає шляху (недосяжна зупинка або всі рейси вже відійшли) — RouteNotFoundError."""
+        """Недосяжна зупинка і пропущений рейс дають PathNotFoundError."""
         net = make_network([("t1", [("A", 600, 600), ("B", 610, 610)])])
-        with self.assertRaises(RouteNotFoundError):
+        with self.assertRaises(PathNotFoundError) as context:
             shortest_path_from(net, "A", "D", 590.0)
+        self.assertEqual((context.exception.from_stop, context.exception.to_stop), ("A", "D"))
         with self.assertRaises(RouteNotFoundError):
             shortest_path_from(net, "A", "B", 700.0)
 

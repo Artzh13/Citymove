@@ -8,7 +8,7 @@ from math import isfinite
 from operator import itemgetter
 from typing import NamedTuple
 
-from ..domain import Network, RouteNotFoundError, StopNotFoundError
+from ..domain import Network, PathNotFoundError, StopNotFoundError
 from .graph import TransportGraph
 from .metrics import (
     average_shortest_path_length,
@@ -128,7 +128,7 @@ def _search(graph: TransportGraph, start_stop_id: str, end_stop_id: str,
         for destination, duration in graph.walks[stop]:
             enqueue((destination, walk_mode), now + duration, label.surcharge, now, label)
 
-    raise RouteNotFoundError(start_stop_id, end_stop_id)
+    raise PathNotFoundError(start_stop_id, end_stop_id)
 
 
 def find_journey(network: Network, start_stop_id: str, end_stop_id: str, time_0: float,

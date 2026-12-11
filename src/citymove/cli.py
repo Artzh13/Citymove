@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .core import TransportRouter, find_journey
 from .dataio import load_network, validate_feed
-from .domain import Network, NetworkError, StopNotFoundError
+from .domain import Network, NetworkError, StopNotFoundError, ScheduleError, hhmm_to_minutes, minutes_to_hhmm
 from .infra import logger, timed, log_call, load_config
 
 # параметри за замовчуванням беремо з config.json у корені репозиторію (не залежить від поточної папки)
@@ -14,20 +14,14 @@ DEFAULT_PENALTY = float(CONFIG.get("transfer_penalty_min", 5))
 
 
 def parse_time(value: str) -> float:
-    """перетворює час 'HH:MM' на хвилини від опівночі (для argparse type=)"""
+    """Адаптер спільного парсера для argparse."""
     try:
-        hours, minutes = map(int, value.split(":"))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"невірний формат часу '{value}', очікується HH:MM") from None
-    if hours < 0 or not 0 <= minutes < 60:
-        raise argparse.ArgumentTypeError(f"невірний час '{value}'")
-    return float(hours * 60 + minutes)
+        return float(hhmm_to_minutes(value))
+    except ScheduleError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
-def format_time(minutes: float) -> str:
-    """хвилини від опівночі -> 'HH:MM' (години можуть бути >= 24 для рейсів після опівночі)"""
-    total = int(round(minutes))
-    return f"{total // 60:02d}:{total % 60:02d}"
+format_time = minutes_to_hhmm
 
 
 def resolve_stop(network: Network, query: str) -> str:
