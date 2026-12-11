@@ -1,7 +1,7 @@
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
-from .domain import Stop, Trip, Route, StopNotFoundError, Bus, Network
+from .domain import Stop, Trip, Route, StopNotFoundError, Bus, Network, minutes_to_hhmm
 
 import heapq
 from abc import ABC, abstractmethod
@@ -85,9 +85,7 @@ def departure_board_table(stop_query: str, trips: list) -> str:
         lines.append(f"| {'Рейсів на сьогодні більше немає':^{width - 4}} |")
     else:
         for dep_min, trip, dest_str in matching_trips:
-            hours = (dep_min // 60) % 24
-            minutes = dep_min % 60
-            time_str = f"{hours:02d}:{minutes:02d}:00"
+            time_str = minutes_to_hhmm(dep_min) + ":00"
 
             route_str = trip.route.short_name
             type_str = trip.route.transport.name()
@@ -280,8 +278,8 @@ def route_summary_table(route: Route, trips: list[Trip]) -> str:
     ]
     
     if route_trips:
-        first_dep = f"{route_trips[0].start_time // 60:02d}:{route_trips[0].start_time % 60:02d}"
-        last_dep = f"{route_trips[-1].start_time // 60:02d}:{route_trips[-1].start_time % 60:02d}"
+        first_dep = minutes_to_hhmm(route_trips[0].start_time)
+        last_dep = minutes_to_hhmm(route_trips[-1].start_time)
         intervals = [b.start_time - a.start_time for a, b in zip(route_trips, route_trips[1:])]
         avg_int = f"{sum(intervals) / len(intervals):.1f} хв" if intervals else "—"
         lines.append(f"| {'Перший рейс:':<25} {first_dep:<35} |")
@@ -477,10 +475,7 @@ class BaseChart(ABC):
 #===========================================================================================================================
 def _format_minutes_hhmm(minutes: float, _pos: int = 0) -> str:
     """Форматує хвилини від опівночі у вигляд ГГ:ХХ для підписів осі часу."""
-    total = int(round(minutes))
-    hours = (total // 60) % 24
-    mins = total % 60
-    return f"{hours:02d}:{mins:02d}"
+    return minutes_to_hhmm(minutes)
 
 #===========================================================================================================================
 class TimeSpaceChart(BaseChart):

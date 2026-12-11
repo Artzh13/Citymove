@@ -1,11 +1,18 @@
 """Календар курсування і розклад відправлень для CityMove."""
 
+from __future__ import annotations
+
 from bisect import bisect_left, bisect_right
 from heapq import merge
 from operator import itemgetter
 from typing import Iterator
 
-from . import Network, StopNotFoundError, Trip
+from typing import TYPE_CHECKING
+from .entities import Trip
+from .errors import StopNotFoundError
+
+if TYPE_CHECKING:
+    from .network import Network
 
 _MINUTES_PER_DAY = 24 * 60
 _departure_minute = itemgetter(0)

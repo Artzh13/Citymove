@@ -2,7 +2,11 @@
 
 from typing import Any
 
-from . import Network, Route, ScheduleError, ServiceCalendar, Stop, TransportFactory, Trip
+from .network import Network
+from .entities import Route, Stop, Trip
+from .errors import ScheduleError
+from .schedule import ServiceCalendar
+from .transport import TransportFactory
 
 FORMAT_NAME = "citymove-network"
 FORMAT_VERSION = 1
