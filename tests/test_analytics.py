@@ -30,6 +30,8 @@ from src.citymove.analytics import (
     trips_by_route_hour,
     trips_by_weekday_hour,
     headways,
+    compare_service_scenarios,
+    plot_scenario_hourly_comparison,
 
     BaseChart,
     TimeSpaceChart,

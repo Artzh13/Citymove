@@ -82,7 +82,13 @@
 
 ## 7. Календар і читання фіда (Спринт 2, тиждень 6)
 
-- `ServiceCalendar(days)` — `days: dict[str, set[int]]`, `service_id → {0..6}`, де 0 — понеділок. `is_active(service_id, weekday)`; невідомий `service_id` (мініфід, синтетика) вважається активним щодня. `services_on`, `is_weekend` і `Schedule` додає роль A.
+- `ServiceCalendar(days)` зберігає `service_id → set[int]`, де 0 — понеділок, 6 — неділя. `is_active(service_id, weekday)` вважає невідомий `service_id` активним щодня. `services_on(weekday)` повертає множину відомих календарю ID на цей день. `is_weekend(weekday)` повертає `True` для суботи й неділі.
+- `Schedule(network, calendar)` і `ServiceCalendar` визначені в `domain/schedule.py` та доступні через `src.citymove.domain`. Передавай `network.calendar`, щоб використати календар фіда. Розклад створює індекс відправлень без кінцевих зупинок рейсів. Після зміни мережі або часу рейсів створи новий `Schedule`.
+- `next_departure(stop_id, time, weekday)` повертає найближче `(хвилина, Trip)` у задану хвилину або пізніше, або `None` за відсутності відправлень.
+- `departures(stop_id, start, end, weekday)` повертає відсортовані пари `(хвилина, Trip)` із проміжку `[start, end]` для табло. Обидві межі включено.
+- `active_trips(time, weekday)` повертає список рейсів, для яких час між першим відправленням і останнім прибуттям включно. Час може бути дробовим для анімації.
+- Час запиту й результату відраховується від опівночі заданого дня. Понеділкове відправлення `24:30` у запиті на вівторок повертається як `30`. Якщо запит задано відносно понеділка в хвилинах після опівночі, відправлення доступне як `1470`.
+- Невідома зупинка в методах відправлення викликає `StopNotFoundError`. Методи `Schedule` приймають `weekday` від 0 до 6, інакше кидають `ValueError`.
 - `load_network(source)` і `validate_feed(source)` приймають шлях до папки, шлях до `.zip` (без розпакування) або вже відкритий `GtfsFeed`. Неіснуючий фід: `load_network` кидає `ScheduleError`, `validate_feed` повертає звіт з переліком відсутніх файлів (у строгому режимі — `ScheduleError`).
 - `GtfsFeed(path)` — контекстний менеджер: `has(name)`, `header(name)`, `rows(name)`, `open(name)`, `iter_stop_times()`. Zip читається лише всередині `with`; папку можна й без `with`.
 
