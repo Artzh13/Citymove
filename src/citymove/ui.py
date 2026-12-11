@@ -11,7 +11,7 @@ from tkinter import ttk
 from typing import Any
 
 from .core import Journey, find_journey
-from .domain import Network, NetworkError, Route, Stop
+from .domain import Network, NetworkError, Route, Stop, Trip
 
 # Палітра кольорів та стилів транспорту (сучасна, контрастна)
 TRANSPORT_STYLES: dict[str, dict[str, Any]] = {
@@ -32,6 +32,301 @@ JOURNEY_COLOR: str = "#7c3aed"
 ORIGIN_COLOR: str = "#16a34a"
 LABEL_COLOR: str = "#0f172a"
 
+
+def compute_trip_position(
+    trip: Trip,
+    sim_time: float,
+    stops: dict[str, Stop],
+) -> tuple[float, float] | None:
+    """
+    Обчислює географічні координати (lon, lat) транспортної одиниці на рейсі
+    у момент часу sim_time за допомогою лінійної інтерполяції між зупинками.
+
+    :param trip: об'єкт рейсу з розкладом stop_times.
+    :param sim_time: поточний час симуляції у хвилинах від опівночі.
+    :param stops: словник зупинок мережі {stop_id: Stop}.
+    :return: кортеж (lon, lat) або None, якщо рейс неактивний чи має < 2 зупинок.
+    """
+    schedule = trip.stop_times
+    if len(schedule) < 2:
+        return None
+
+    start_dep = schedule[0][2]
+    end_arr = schedule[-1][1]
+    if sim_time < start_dep or sim_time > end_arr:
+        return None
+
+    for idx, (stop_id, arr_min, dep_min) in enumerate(schedule):
+        if arr_min <= sim_time <= dep_min:
+            stop = stops.get(stop_id)
+            return (stop.lon, stop.lat) if stop else None
+
+        if idx < len(schedule) - 1:
+            next_id, next_arr, _ = schedule[idx + 1]
+            if dep_min <= sim_time <= next_arr:
+                s1 = stops.get(stop_id)
+                s2 = stops.get(next_id)
+                if not s1 or not s2:
+                    return None
+                span = next_arr - dep_min
+                if span <= 0:
+                    return (s2.lon, s2.lat)
+                ratio = (sim_time - dep_min) / span
+                lon = s1.lon + (s2.lon - s1.lon) * ratio
+                lat = s1.lat + (s2.lat - s1.lat) * ratio
+                return (lon, lat)
+
+    return None
+
+
+class Observable:
+    """Реалізує патерн Observer для сповіщення підписників про події."""
+
+    def __init__(self):
+        """Ініціалізує словник подій та їхніх підписників."""
+        self._listeners = {}
+
+    def subscribe(self, event: str, callback) -> None:
+        """
+        Підписує функцію на певну подію.
+
+        event — назва події.
+        callback — функція, яка викликається при виникненні події.
+        """
+        self._listeners.setdefault(event, []).append(callback)
+
+    def notify(self, event: str, value) -> None:
+        """
+        Сповіщає всіх підписників про виникнення події.
+
+        event — назва події.
+        value — значення, яке передається підписникам.
+        """
+        for callback in self._listeners.get(event, []):
+            callback(value)
+
+
+class Paused:
+    """Стан призупиненої симуляції, у якому час не змінюється."""
+
+    label = "▶ Пуск"
+
+    def toggle(self, clock) -> None:
+        """Переводить годинник симуляції у стан відтворення."""
+        clock.state = Playing()
+
+    def tick(self, clock, dt: float) -> None:
+        """Залишає час симуляції незмінним під час паузи."""
+        pass
+
+
+class Playing:
+    """Стан активної симуляції, у якому час поступово збільшується."""
+
+    label = "⏸ Пауза"
+
+    def toggle(self, clock) -> None:
+        """Переводить годинник симуляції у стан паузи."""
+        clock.state = Paused()
+
+    def tick(self, clock, dt: float) -> None:
+        """
+        Збільшує час симуляції з урахуванням швидкості.
+
+        clock — годинник симуляції.
+        dt — тривалість одного кроку в секундах.
+        """
+        clock.set_time(clock.time + clock.speed * dt)
+
+
+class SimulationClock(Observable):
+    """
+    Керує часом, швидкістю та станом симуляції руху транспорту.
+
+    Використовує патерн State для перемикання між відтворенням
+    і паузою та Observer для сповіщення підписників.
+    """
+
+    def __init__(self, root, start: float = 480,
+                 speed: float = 1.0,
+                 period_ms: int = 100,
+                 weekday: int = 0):
+        """
+        Ініціалізує годинник симуляції.
+
+        root — об'єкт Tkinter для планування оновлень.
+        start — початковий час у хвилинах від початку доби.
+        speed — хвилини симуляції за одну реальну секунду.
+        period_ms — інтервал оновлення в мілісекундах.
+        weekday — день тижня (0 — понеділок, 6 — неділя).
+        """
+        super().__init__()
+
+        self.root = root
+        self.time = start
+        self.period = period_ms
+        self.weekday = weekday
+        self.state = Paused()
+        self.job = None
+
+        self.set_speed(speed)
+
+    def set_time(self, time: float) -> None:
+        """
+        Встановлює поточний час симуляції.
+
+        При переході через північ змінює день тижня.
+        Сповіщає підписників про оновлення часу.
+        """
+        days, self.time = divmod(float(time), 1440)
+        self.weekday = (self.weekday + int(days)) % 7
+
+        self.notify("tick", self.time)
+
+    def set_speed(self, speed: float) -> None:
+        """
+        Встановлює швидкість симуляції.
+
+        Викликає ValueError, якщо швидкість недодатна
+        або нескінченна.
+        """
+        if not math.isfinite(speed) or speed <= 0:
+            raise ValueError("Некоректна швидкість")
+
+        self.speed = float(speed)
+
+    def toggle(self) -> None:
+        """
+        Перемикає симуляцію між відтворенням і паузою.
+
+        Запускає або скасовує таймер та сповіщає
+        підписників про зміну стану.
+        """
+        self.state.toggle(self)
+
+        if isinstance(self.state, Playing):
+            self.job = self.root.after(
+                self.period, self._loop
+            )
+
+        elif self.job is not None:
+            self.root.after_cancel(self.job)
+            self.job = None
+
+        self.notify("state", self.state)
+
+    def _loop(self) -> None:
+        """
+        Виконує один крок симуляції.
+
+        Оновлює час відповідно до поточного стану
+        та планує наступний крок через after().
+        """
+        self.job = None
+
+        self.state.tick(self, self.period / 1000)
+
+        if isinstance(self.state, Playing) and self.job is None:
+            self.job = self.root.after(
+                self.period, self._loop
+            )
+
+def positions_at(service: Network, time: float, weekday: int):
+    """
+    Визначає координати активних рейсів у заданий момент часу.
+
+    Враховує рейси поточного дня та нічні рейси,
+    які розпочалися попереднього дня.
+
+    :param service: транспортна мережа.
+    :param time: час у хвилинах від початку доби.
+    :param weekday: день тижня (0 — понеділок, 6 — неділя).
+    :return: генератор пар (рейс, координати).
+    """
+    for trip in service.trips.values():
+        position = None
+
+        # Перевіряємо рейси поточного дня
+        if service.calendar.is_active(trip.service_id, weekday):
+            position = compute_trip_position(
+                trip, time, service.stops
+            )
+
+        # Перевіряємо нічні рейси попереднього дня
+        if position is None:
+            previous_day = (weekday - 1) % 7
+
+            if service.calendar.is_active(trip.service_id, previous_day):
+                position = compute_trip_position(
+                    trip, time + 1440, service.stops
+                )
+
+        if position is not None:
+            yield trip, position
+
+class VehiclesLayer:
+    """
+    Керує графічним шаром транспортних засобів на карті.
+
+    Створює, переміщує та видаляє маркери транспорту
+    відповідно до поточного стану симуляції.
+    """
+
+    def __init__(self, canvas: tk.Canvas):
+        """
+        Ініціалізує шар транспортних засобів.
+
+        canvas — полотно для відображення маркерів.
+        items — словник ідентифікаторів рейсів та маркерів.
+        """
+        self.canvas = canvas
+        self.items = {}
+
+    def clear(self) -> None:
+        """Видаляє всі маркери транспорту та очищає словник."""
+        self.canvas.delete("vehicle")
+        self.items.clear()
+
+    def update(self, markers) -> None:
+        """
+        Оновлює розташування транспортних засобів на карті.
+
+        markers — послідовність кортежів
+        (trip_id, x, y, r, color), де:
+
+        trip_id — ідентифікатор рейсу;
+        x, y — координати центра маркера;
+        r — половина розміру маркера;
+        color — колір маркера.
+
+        Наявні маркери переміщує через coords(),
+        нові створює, а неактивні видаляє.
+        """
+        active = set()
+
+        for trip_id, x, y, r, color in markers:
+            active.add(trip_id)
+            bounds = (x-r, y-r, x+r, y+r)
+
+            # Переміщення наявного маркера
+            if trip_id in self.items:
+                self.canvas.coords(
+                    self.items[trip_id], *bounds
+                )
+
+            # Створення маркера нового рейсу
+            else:
+                self.items[trip_id] = self.canvas.create_rectangle(
+                    *bounds,
+                    fill=color,
+                    outline="#ffffff",
+                    width=1.8,
+                    tags=("vehicle", f"vehicle_{trip_id}")
+                )
+
+        # Видалення маркерів неактивних рейсів
+        for trip_id in self.items.keys() - active:
+            self.canvas.delete(self.items.pop(trip_id))
 
 class NetworkCanvas(tk.Canvas):
     """
@@ -96,6 +391,8 @@ class NetworkCanvas(tk.Canvas):
 
         # Кеш маршрутів для кожної зупинки: {stop_id: [Route, ...]}
         self.stop_routes: dict[str, list[Route]] = {}
+        # Кеш унікальних послідовностей зупинок маршрутів
+        self.route_patterns: dict[str, set[tuple[str, ...]]] = {}
 
         # Географічні межі мережі та коефіцієнт корекції широти
         self.min_lon: float = 0.0
@@ -111,6 +408,17 @@ class NetworkCanvas(tk.Canvas):
         self._drag_start_x: float = 0.0
         self._drag_start_y: float = 0.0
         self._dragged: bool = False
+
+        # Годинник симуляції руху транспорту
+        self.clock = SimulationClock(self)
+
+        # Графічний шар рухомих транспортних засобів
+        self.vehicles_layer = VehiclesLayer(self)
+
+        # Підписка полотна на оновлення часу симуляції
+        self.clock.subscribe("tick", self._on_clock_tick)
+
+
 
         self._bind_events()
 
@@ -157,12 +465,26 @@ class NetworkCanvas(tk.Canvas):
                         seen[sid].add(trip.route.route_id)
                         self.stop_routes.setdefault(sid, []).append(trip.route)
 
+        # Формуємо кеш послідовностей зупинок маршрутів
+        self.route_patterns.clear()
+
+        for trip in network.trips.values():
+            stops = tuple(
+                stop_time[0]
+                for stop_time in trip.stop_times
+            )
+
+            if len(stops) >= 2:
+                self.route_patterns.setdefault(
+                    trip.route.route_id, set()
+                ).add(stops)
         # Для великих мереж підписи за замовчуванням вимкнені, щоб уникнути захаращення
         if network and len(network.stops) > 50:
             self.show_labels = False
 
         self._compute_bounds()
         self.reset_view()
+
 
     def _compute_bounds(self) -> None:
         """Обчислює крайні координати (bounding box) для зупинок мережі."""
@@ -284,8 +606,23 @@ class NetworkCanvas(tk.Canvas):
         lat = (cur_h - base_y - self._base_offset_y) / self._base_scale + self.min_lat
         return lon, lat
 
+    def _get_route_patterns(self, route: Route) -> set[tuple[str, ...]]:
+        """
+        Повертає унікальні послідовності зупинок маршруту з кешу.
+
+        Якщо маршрут не має придатних рейсів, використовує
+        його основний список зупинок.
+
+        :param route: транспортний маршрут.
+        :return: множина унікальних послідовностей зупинок.
+        """
+        return self.route_patterns.get(
+            route.route_id, {tuple(route.stops)}
+        )
+
     def draw_network(self) -> None:
         """Повністю перемальовує лінії маршрутів, вузли зупинок та підписи."""
+        self.vehicles_layer.clear()
         self.delete("all")
         if not self.network or not self.network.stops:
             self.create_text(
@@ -309,34 +646,42 @@ class NetworkCanvas(tk.Canvas):
             key=lambda r: TRANSPORT_STYLES.get(r.transport.name() if hasattr(r.transport, "name") else "", DEFAULT_STYLE)["z"],
         )
 
-        # 2. Малюємо лінії маршрутів
+        # 2. Малюємо лінії маршрутів з урахуванням усіх варіантів рейсів
         for route in sorted_routes:
             transport_name = route.transport.name() if hasattr(route.transport, "name") else ""
+
             if transport_name and transport_name not in self.enabled_transports:
                 continue
 
-            coords: list[float] = []
-            for stop_id in route.stops:
-                stop = self.network.stops.get(stop_id)
-                if stop:
-                    coords.extend(self.geo_to_canvas(stop.lon, stop.lat))
+            style = TRANSPORT_STYLES.get(transport_name, DEFAULT_STYLE)
+            is_active = route.route_id in active_route_ids
 
-            if len(coords) >= 4:
-                style = TRANSPORT_STYLES.get(transport_name, DEFAULT_STYLE)
-                is_active = route.route_id in active_route_ids
+            line_color = HIGHLIGHT_ROUTE_COLOR if is_active else style["color"]
+            line_width = style["width"] + 2.0 if is_active else style["width"]
 
-                line_color = HIGHLIGHT_ROUTE_COLOR if is_active else style["color"]
-                line_width = style["width"] + 2.0 if is_active else style["width"]
+            # Отримуємо унікальні послідовності зупинок маршруту
+            for pattern in self._get_route_patterns(route):
+                coords: list[float] = []
 
-                self.create_line(
-                    coords,
-                    fill=line_color,
-                    width=line_width,
-                    capstyle=tk.ROUND,
-                    joinstyle=tk.ROUND,
-                    tags=("route", f"route_{route.route_id}"),
-                )
+                # Перетворюємо координати зупинок на координати полотна
+                for stop_id in pattern:
+                    stop = self.network.stops.get(stop_id)
 
+                    if stop:
+                        coords.extend(
+                            self.geo_to_canvas(stop.lon, stop.lat)
+                        )
+
+                # Малюємо окрему лінію для кожного варіанта маршруту
+                if len(coords) >= 4:
+                    self.create_line(
+                        coords,
+                        fill=line_color,
+                        width=line_width,
+                        capstyle=tk.ROUND,
+                        joinstyle=tk.ROUND,
+                        tags=("route", f"route_{route.route_id}"),
+                    )
         # 2.1. Підсвічуємо знайдений найкоротший шлях (якщо вибрана пара зупинок)
         if self.current_journey:
             for leg_idx, (trip_id, frm_id, to_id, _dep, _arr) in enumerate(self.current_journey.legs):
@@ -354,8 +699,16 @@ class NetworkCanvas(tk.Canvas):
         # 3. Динамічний розмір зупинки (зростає при наближенні)
         current_radius = max(3.5, min(8.5, self.base_stop_radius * math.sqrt(self.scale)))
 
-        # 4. Малюємо зупинки
-        visible_stops = self.network.stops.items()
+        # 4. Малюємо зупинки (лише для активних видів транспорту; зупинки без маршрутів не ховаємо)
+        visible_stops = [
+            (sid, stop)
+            for sid, stop in self.network.stops.items()
+            if not self.stop_routes.get(sid)
+            or any(
+                (r.transport.name() if hasattr(r.transport, "name") else "") in self.enabled_transports
+                for r in self.stop_routes[sid]
+            )
+        ]
         for stop_id, stop in visible_stops:
             x, y = self.geo_to_canvas(stop.lon, stop.lat)
             r = current_radius
@@ -450,6 +803,131 @@ class NetworkCanvas(tk.Canvas):
                 state=label_state,
                 tags=("stop_label", f"label_{stop_id}"),
             )
+
+        # 6. Малюємо рухомі транспортні одиниці поверх карти
+        self.draw_vehicles()
+
+    def draw_vehicles(self) -> None:
+        """
+        Оновлює графічний шар рухомих транспортних засобів.
+
+        Визначає активні рейси відповідно до поточного часу
+        та дня тижня, враховує фільтри видів транспорту
+        і перетворює географічні координати на екранні.
+
+        Передає отримані маркери до VehiclesLayer.
+        """
+        if not self.network or not self.network.stops:
+            self.vehicles_layer.clear()
+            return
+
+        # Розмір маркера залежно від масштабу карти
+        r = max(
+            4.5,
+            min(9.0, self.base_stop_radius * math.sqrt(self.scale) + 1.0)
+        )
+
+        markers: list[tuple[str, float, float, float, str]] = []
+
+        # Отримуємо активні рейси та їхні координати
+        for trip, pos in positions_at(
+            self.network, self.clock.time, self.clock.weekday
+        ):
+            t_name = (
+                trip.route.transport.name()
+                if hasattr(trip.route.transport, "name")
+                else ""
+            )
+
+            # Враховуємо фільтри видів транспорту
+            if t_name and t_name not in self.enabled_transports:
+                continue
+
+            # Перетворюємо географічні координати на екранні
+            x, y = self.geo_to_canvas(pos[0], pos[1])
+
+            color = TRANSPORT_STYLES.get(
+                t_name, DEFAULT_STYLE
+            )["color"]
+
+            markers.append((trip.trip_id, x, y, r, color))
+
+        # Оновлюємо графічний шар транспорту
+        self.vehicles_layer.update(markers)
+
+    @property
+    def sim_time(self) -> float:
+        """Повертає поточний час симуляції у хвилинах."""
+        return self.clock.time
+
+    @property
+    def animation_speed(self) -> float:
+        """Повертає поточну швидкість симуляції у хвилинах за секунду."""
+        return self.clock.speed
+
+    @property
+    def animation_running(self) -> bool:
+        """Повертає True, якщо симуляція перебуває у стані Playing."""
+        return isinstance(self.clock.state, Playing)
+
+    @property
+    def _animation_job(self) -> str | None:
+        """Повертає ідентифікатор запланованого таймера симуляції."""
+        return self.clock.job
+
+    def _on_clock_tick(self, sim_time: float) -> None:
+        """
+        Обробляє подію оновлення часу симуляції.
+
+        :param sim_time: поточний час симуляції у хвилинах.
+        """
+        self.draw_vehicles()
+
+    def set_sim_time(self, sim_time: float) -> None:
+        """
+        Встановлює поточний час через годинник симуляції.
+
+        :param sim_time: час у хвилинах від початку доби.
+        """
+        self.clock.set_time(sim_time)
+
+    def set_animation_speed(self, speed: float) -> None:
+        """
+        Встановлює швидкість годинника симуляції.
+
+        :param speed: хвилини симуляції за одну реальну секунду.
+        :raises ValueError: якщо швидкість некоректна.
+        """
+        self.clock.set_speed(speed)
+
+    def start_animation(self) -> None:
+        """Запускає симуляцію, якщо вона перебуває у стані паузи."""
+        if not self.animation_running:
+            self.clock.toggle()
+
+    def pause_animation(self) -> None:
+        """Призупиняє активну симуляцію."""
+        if self.animation_running:
+            self.clock.toggle()
+
+    def toggle_animation(self) -> bool:
+        """
+        Перемикає стан симуляції між Playing та Paused.
+
+        :return: True, якщо симуляція активна, інакше False.
+        """
+        self.clock.toggle()
+        return self.animation_running
+
+    def step_animation(self) -> None:
+        """
+        Виконує один ручний крок симуляції.
+
+        Збільшує час відповідно до швидкості
+        та тривалості одного кроку.
+        """
+        delta = self.clock.speed * (self.clock.period / 1000)
+        self.clock.set_time(self.clock.time + delta)
 
     def zoom(
         self,
@@ -673,8 +1151,15 @@ class MainWindow(tk.Tk):
         self.canvas.on_stop_hover = self._on_stop_hover
         self.canvas.on_stop_select = self._on_stop_select
         self.canvas.on_journey_change = self._on_journey_change
+        
 
         self._create_toolbar()
+        self._create_animation_bar()
+
+        # Підписка інтерфейсу на події годинника симуляції
+        self.canvas.clock.subscribe("tick", self._on_sim_time_change)
+        self.canvas.clock.subscribe("state", self._on_animation_state_change)
+
         main_container.pack(fill=tk.BOTH, expand=True)
 
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -725,7 +1210,7 @@ class MainWindow(tk.Tk):
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
 
         # Час відправлення та скидання вибраного шляху
-        ttk.Label(toolbar, text="Час:").pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Label(toolbar, text="Час відправлення:").pack(side=tk.LEFT, padx=(0, 2))
         self._time_var = tk.StringVar(value="08:00")
         time_entry = ttk.Entry(toolbar, textvariable=self._time_var, width=6)
         time_entry.pack(side=tk.LEFT, padx=2)
@@ -733,6 +1218,89 @@ class MainWindow(tk.Tk):
 
         btn_clear_route = ttk.Button(toolbar, text="✖ Скинути шлях", command=self.canvas.clear_route)
         btn_clear_route.pack(side=tk.LEFT, padx=4)
+
+    def _create_animation_bar(self) -> None:
+        """Створює панель керування анімацією руху транспорту (Пуск/Пауза, швидкість, час)."""
+        anim_bar = ttk.Frame(self, padding=(6, 0, 6, 6))
+        anim_bar.pack(side=tk.TOP, fill=tk.X)
+
+        self.btn_play_pause = ttk.Button(
+            anim_bar,
+            text="▶ Пуск",
+            command=self._toggle_animation,
+            width=11,
+        )
+        self.btn_play_pause.pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Label(anim_bar, text="Швидкість симуляції:").pack(side=tk.LEFT, padx=(0, 4))
+        self._speed_var = tk.DoubleVar(value=self.canvas.animation_speed)
+        self.speed_scale = tk.Scale(
+            anim_bar,
+            from_=0.5,
+            to=20.0,
+            resolution=0.5,
+            orient=tk.HORIZONTAL,
+            variable=self._speed_var,
+            command=self._on_speed_change,
+            length=160,
+            showvalue=False,
+        )
+        self.speed_scale.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._speed_label = ttk.Label(anim_bar, text=f"{self.canvas.animation_speed:.1f} хв/с", width=9)
+        self._speed_label.pack(side=tk.LEFT, padx=(0, 12))
+
+        self._sim_time_label = ttk.Label(
+            anim_bar,
+            text=f"🕒 {self._format_minutes(self.canvas.sim_time)}",
+            font=("TkDefaultFont", 10, "bold"),
+        )
+        self._sim_time_label.pack(side=tk.LEFT)
+
+    def _toggle_animation(self) -> None:
+        """Перемикає поточний стан годинника симуляції."""
+        self.canvas.clock.toggle()
+
+    def _on_animation_state_change(self, state: Paused | Playing) -> None:
+        """
+        Оновлює текст кнопки відповідно до стану симуляції.
+
+        :param state: поточний стан годинника (Paused або Playing).
+        """
+        self.btn_play_pause.config(text=state.label)
+
+    def _on_speed_change(self, value: str) -> None:
+        """
+        Змінює швидкість симуляції при переміщенні повзунка.
+
+        :param value: вибране значення швидкості.
+        """
+        speed = max(0.5, float(value))
+        self.canvas.set_animation_speed(speed)
+
+        if hasattr(self, "_speed_label"):
+            self._speed_label.config(text=f"{speed:.1f} хв/с")
+
+    def _on_sim_time_change(self, sim_time: float) -> None:
+        """
+        Оновлює мітку годинника при отриманні події tick.
+
+        :param sim_time: поточний час симуляції у хвилинах.
+        """
+        if hasattr(self, "_sim_time_label"):
+            self._sim_time_label.config(
+                text=f"🕒 {self._format_minutes(sim_time)}"
+            )
+
+    def destroy(self) -> None:
+        """
+        Зупиняє симуляцію перед закриттям головного вікна.
+
+        Скасовує запланований таймер для коректного
+        завершення роботи програми.
+        """
+        self.canvas.pause_animation()
+        super().destroy()
 
     def _apply_filters(self) -> None:
         """Передає активні фільтри транспорту на полотно."""
@@ -756,6 +1324,7 @@ class MainWindow(tk.Tk):
             font=("TkDefaultFont", 9),
             relief=tk.FLAT,
             bg="#f1f5f9",
+            fg="#0f172a",
             padx=8,
             pady=8,
         )
@@ -822,6 +1391,7 @@ class MainWindow(tk.Tk):
             if hh < 0 or not (0 <= mm < 60):
                 raise ValueError
             self.canvas.departure_time = float(hh * 60 + mm)
+            self.canvas.set_sim_time(self.canvas.departure_time)
         except ValueError:
             self.status.config(text="Помилка: введіть час у форматі HH:MM (наприклад, 08:00)")
             return
@@ -876,13 +1446,35 @@ class MainWindow(tk.Tk):
             self.status.config(text=f"Маршрут не знайдено: {orig_name} -> {dest_name}")
             return
 
+                # Обчислюємо загальну тривалість поїздки
         dur = journey.arrival - self.canvas.departure_time
+
+        # Визначаємо фактичний час першого відправлення
+        first_dep = (
+            journey.legs[0][3]
+            if journey.legs
+            else self.canvas.departure_time
+        )
+
+        # Обчислюємо час безпосередньо в транспорті
+        ride_time = sum(
+            arr - dep
+            for _, _, _, dep, arr in journey.legs
+        )
+
+        # Обчислюємо час очікування з урахуванням пересадок
+        wait_time = dur - ride_time
+
         lines = [
             f"🟢 Звідки: {orig_name}\n",
-            f"🟣 Куди:   {dest_name}\n",
-            f"Відправлення: {self._format_minutes(self.canvas.departure_time)}\n",
-            f"Прибуття:     {self._format_minutes(journey.arrival)}\n",
-            f"У дорозі: {dur:.0f} хв | Пересадок: {journey.transfers}\n\n",
+            f"🟣 Куди:   {dest_name}\n\n",
+            f"Початок пошуку: {self._format_minutes(self.canvas.departure_time)}\n",
+            f"Відправлення: {self._format_minutes(first_dep)}\n",
+            f"Прибуття: {self._format_minutes(journey.arrival)}\n\n",
+            f"Очікування: {wait_time:.0f} хв\n",
+            f"Час у транспорті: {ride_time:.0f} хв\n",
+            f"Загальний час: {dur:.0f} хв\n",
+            f"Пересадок: {journey.transfers}\n\n",
             "Ділянки поїздки:\n",
         ]
         for idx, (trip_id, frm, to, dep, arr) in enumerate(journey.legs, 1):
