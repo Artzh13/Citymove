@@ -9,7 +9,6 @@
 Код завершення 0 означає «зелений стан» проєкту.
 """
 import argparse
-import logging
 import os
 import shutil
 import subprocess
@@ -30,14 +29,15 @@ def nbconvert_available() -> bool:
 
 
 def run_notebook(notebook: Path = NOTEBOOK) -> bool:
-    """Виконує всі клітинки ноутбука (Run All) у тимчасову папку; без nbconvert крок пропускається."""
+    """Виконує всі клітинки ноутбука (Run All) у тимчасову папку; без nbconvert — пропуск."""
     if not nbconvert_available():
         print(f"nbconvert не знайдено - пропускаю запуск {notebook.name}")
         return True
     with tempfile.TemporaryDirectory() as tmp:
         cmd = [shutil.which("jupyter"), "nbconvert", "--to", "notebook", "--execute", str(notebook),
                "--output-dir", tmp]
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace")
     if result.returncode != 0:
         print(result.stderr[-2000:])  # хвіст трейсбеку клітинки, що впала
     return result.returncode == 0
@@ -47,21 +47,24 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Прогін тестів CityMove")
     parser.add_argument("-v", "--verbose", action="store_true", help="детальний вивід unittest")
     parser.add_argument("--e2e", action="store_true", help="також запустити наскрізний сценарій")
-    parser.add_argument("--notebook", action="store_true", help="також виконати notebooks/report.ipynb")
+    parser.add_argument("--notebook", action="store_true",
+                        help="також виконати notebooks/report.ipynb")
     args = parser.parse_args()
 
-    # тести навмисно викликають помилки - не засмічуємо вивід логами
-    logging.disable(logging.CRITICAL)
+    # логування не вимикаємо: infra.py нічого не виводить, доки точка входу не викличе
+    # setup_logging(), а тести декораторів перевіряють записи через assertLogs
     os.chdir(ROOT)
-    sys.path.insert(0, str(ROOT))  # щоб працювали імпорти виду `from src.citymove...`
-    sys.path.insert(1, str(ROOT / "src"))  # і виду `from citymove...`
+    # єдиний стиль імпорту — `from src.citymove...`; варіант `citymove...` (через PYTHONPATH=src)
+    # завантажив би ДРУГУ копію модулів, і класи/винятки з них не були б рівні між собою
+    sys.path.insert(0, str(ROOT))
 
     suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"))
     result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
     ok = result.wasSuccessful()
 
     if args.e2e:
-        ok = subprocess.run([sys.executable, str(ROOT / "scripts" / "e2e_demo.py")]).returncode == 0 and ok
+        e2e = subprocess.run([sys.executable, str(ROOT / "scripts" / "e2e_demo.py")])
+        ok = e2e.returncode == 0 and ok
 
     if args.notebook:
         nb_ok = run_notebook()

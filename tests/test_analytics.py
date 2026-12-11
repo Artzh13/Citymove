@@ -422,6 +422,13 @@ class TestSprint2AnalyticsPipeline(unittest.TestCase):
         self.assertIn("08:32:00", table)
         self.assertIn("s3", table)  # кінцева зупинка
 
+    def test_departure_board_terminal_stop_has_no_departures(self):
+        """Межовий випадок: на кінцевій s3 рейси лише прибувають, тож відправлень немає."""
+        table = departure_board_table("s3", [self.t1, self.t2])
+        self.assertNotIn("08:25:00", table)
+        self.assertNotIn("08:45:00", table)
+        self.assertIn("Рейсів на сьогодні більше немає", table)
+
 
 class TestSprint2ChartsWeek6(unittest.TestCase):
     def test_static_heatmap_uses_walking_links(self):

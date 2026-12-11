@@ -61,9 +61,11 @@ def departure_board_table(stop_query: str, trips: list) -> str:
 
     matching_trips = []
     for trip in trips:
-        st_match = next((st for st in trip.stop_times if matches_stop(st[0])), None)
-        if st_match is not None:
-            dep_min = st_match[2]
+        idx = next((i for i, st in enumerate(trip.stop_times) if matches_stop(st[0])), None)
+        if idx is not None:
+            if idx == len(trip.stop_times) - 1:
+                continue  # кінцева цього рейсу: звідси він уже не відправляється
+            dep_min = trip.stop_times[idx][2]
             dest = trip.stop_times[-1][0] if trip.stop_times else (trip.route.stops[-1] if trip.route.stops else "Невідомо")
             matching_trips.append((dep_min, trip, dest))
         elif any(matches_stop(s) for s in trip.route.stops):

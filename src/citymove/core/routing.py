@@ -173,11 +173,17 @@ class TransportRouter:
         self.graph = TransportGraph(self.network, self.max_walk_m, self.walk_kmh, self.weekday)
         self._cached_key = self._graph_key()
 
+    def refresh_graph_if_needed(self) -> bool:
+        """Оновлює застарілий граф і повертає True, якщо його перебудовано."""
+        if self._cached_key == self._graph_key():
+            return False
+        self.refresh_graph()
+        return True
+
     def journey(self, start_stop_id: str, end_stop_id: str,
                 time_0: float, penalty: float | None = None) -> Journey:
         """Повертає маршрут, повторно використовуючи граф тієї ж мережі та дня."""
-        if self._cached_key != self._graph_key():
-            self.refresh_graph()
+        self.refresh_graph_if_needed()
         effective_penalty = self.transfer_penalty if penalty is None else penalty
         return _search(self.graph, start_stop_id, end_stop_id, time_0, effective_penalty)
 
