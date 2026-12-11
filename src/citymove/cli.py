@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 from .core import TransportRouter, find_journey
-from .dataio import load_network, validate_feed
+from .dataio import EXPORTERS, export_network, load_network, validate_feed
 from .domain import Network, NetworkError, StopNotFoundError
 from .infra import logger, timed, log_call, load_config
 
@@ -105,8 +105,25 @@ def create_parser() -> argparse.ArgumentParser:
         help="шлях для збереження зображення"
         )
 
+    # підкоманда export
+    export_parser = subparsers.add_parser(
+        "export",
+        help="експортувати мережу у JSON або CSV"
+        )
+    export_parser.add_argument(
+        "--fmt",
+        required=True,
+        choices=sorted(EXPORTERS),
+        help="формат експорту (json або csv)"
+        )
+    export_parser.add_argument(
+        "--out",
+        required=True,
+        help="шлях до файлу (json) або папки (csv) для експорту"
+        )
+
     # --feed спільний для всіх підкоманд
-    for sub in (route_parser, stats_parser, draw_parser):
+    for sub in (route_parser, stats_parser, draw_parser, export_parser):
         sub.add_argument(
             "--feed",
             default=DEFAULT_FEED,
@@ -173,6 +190,16 @@ def handle_draw(args: argparse.Namespace) -> int:
     return 0
 
 
+@timed
+@log_call
+def handle_export(args: argparse.Namespace) -> int:
+    """обробник для export: експортує мережу у вказаний формат"""
+    network = load_network(args.feed)
+    export_network(network, args.fmt, args.out)
+    print(f"Мережу експортовано у формат '{args.fmt}': {args.out}")
+    return 0
+
+
 def print_route_info(network: Network, journey, time_0: float) -> None:
     """виводить інформацію про знайдений маршрут"""
 
@@ -205,7 +232,7 @@ def print_feed_stats(network: Network, metrics: dict, top: int = 5) -> None:
     print("=========================\n")
 
 
-HANDLERS = {"route": handle_route, "stats": handle_stats, "draw": handle_draw}
+HANDLERS = {"route": handle_route, "stats": handle_stats, "draw": handle_draw, "export": handle_export}
 
 
 def main(argv: list[str] | None = None) -> int:
