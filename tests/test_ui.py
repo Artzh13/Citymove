@@ -1,8 +1,9 @@
 import tkinter as tk
 import unittest
+from unittest.mock import Mock
 
 from src.citymove.domain import Bus, Network, Route, Stop, Tram, Trip
-from src.citymove.ui import JOURNEY_COLOR, MainWindow, NetworkCanvas
+from src.citymove.ui import JOURNEY_COLOR, MainWindow, NetworkCanvas, compute_trip_position, SimulationClock, Paused, Playing, positions_at
 
 
 class TestNetworkCanvas(unittest.TestCase):
@@ -255,7 +256,178 @@ class TestNetworkCanvas(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_compute_trip_position_interpolation_and_bounds(self) -> None:
+        """Інтерполяція позиції рейсу на півдорозі та None поза межами розкладу."""
+        net = self._build_routable_network()
+        trip = net.trips["t1"]  # s1 (50.45, 30.50) о 480 -> s2 (50.46, 30.52) о 490
+        pos = compute_trip_position(trip, 485.0, net.stops)
+        self.assertIsNotNone(pos)
+        self.assertAlmostEqual(pos[0], 30.51, places=4)
+        self.assertAlmostEqual(pos[1], 50.455, places=4)
+        self.assertIsNone(compute_trip_position(trip, 479.0, net.stops))
+        self.assertIsNone(compute_trip_position(trip, 491.0, net.stops))
 
+    def test_draw_vehicles_respects_sim_time_and_filter(self) -> None:
+        """На полотні малюються лише активні у sim_time та дозволені фільтром рейси."""
+        net = self._build_routable_network()
+        canvas = NetworkCanvas(self.root, network=net, width=600, height=400)
+
+        canvas.set_sim_time(485.0)  # активний лише t1 (Автобус)
+        self.assertEqual(len(canvas.find_withtag("vehicle")), 1)
+        self.assertEqual(len(canvas.find_withtag("vehicle_t1")), 1)
+
+        canvas.set_transport_filter({"Трамвай"})
+        self.assertEqual(len(canvas.find_withtag("vehicle")), 0)
+
+        canvas.set_sim_time(470.0)  # до початку руху
+        self.assertEqual(len(canvas.find_withtag("vehicle")), 0)
+
+    def test_animation_start_pause_step_and_speed_error(self) -> None:
+        """Керування анімацією (Пуск/Пауза, крок за швидкістю) та валідація speed <= 0."""
+        net = self._build_routable_network()
+        canvas = NetworkCanvas(self.root, network=net, width=600, height=400)
+
+        canvas.set_sim_time(480.0)
+        canvas.set_animation_speed(10.0)
+        canvas.start_animation()
+        self.assertTrue(canvas.animation_running)
+        self.assertIsNotNone(canvas._animation_job)
+
+        canvas.step_animation()  # +10.0 * (100 / 1000) = +1.0 хв
+        self.assertAlmostEqual(canvas.sim_time, 481.0, places=4)
+
+        canvas.pause_animation()
+        self.assertFalse(canvas.animation_running)
+        self.assertIsNone(canvas._animation_job)
+
+        with self.assertRaises(ValueError):
+            canvas.set_animation_speed(0.0)
+
+    def test_main_window_animation_controls(self) -> None:
+        """Кнопка 'Пуск/Пауза' та повзунок швидкості в MainWindow керують анімацією."""
+        net = self._build_routable_network()
+        app = MainWindow(network=net)
+        app.withdraw()
+        try:
+            self.assertIn("Пуск", app.btn_play_pause.cget("text"))
+            app._toggle_animation()
+            self.assertTrue(app.canvas.animation_running)
+            self.assertIn("Пауза", app.btn_play_pause.cget("text"))
+
+            app._on_speed_change("12.5")
+            self.assertAlmostEqual(app.canvas.animation_speed, 12.5, places=2)
+            self.assertIn("12.5", app._speed_label.cget("text"))
+
+            app._toggle_animation()
+            self.assertFalse(app.canvas.animation_running)
+            self.assertIn("Пуск", app.btn_play_pause.cget("text"))
+        finally:
+            app.destroy()
+
+class TestSimulationClock(unittest.TestCase):
+    """Тести годинника симуляції та його станів."""
+
+    def setUp(self) -> None:
+        """
+        Створює годинник симуляції перед кожним тестом.
+
+        Mock замінює справжнє вікно Tkinter,
+        дозволяючи тестувати логіку без запуску GUI.
+        """
+        self.root = Mock()
+        self.clock = SimulationClock(
+            self.root,
+            start=480,
+            speed=5.0
+        )
+
+    def test_paused_tick(self) -> None:
+        """Перевіряє, що під час паузи час не змінюється."""
+        self.clock.state.tick(self.clock, 1.0)
+
+        self.assertEqual(self.clock.time, 480)
+
+    def test_playing_tick(self) -> None:
+        """Перевіряє збільшення часу в активному стані."""
+        self.clock.toggle()
+        self.clock.state.tick(self.clock, 2.0)
+
+        self.assertEqual(self.clock.time, 490)
+
+    def test_toggle_state(self) -> None:
+        """Перевіряє перемикання між Paused та Playing."""
+        self.assertIsInstance(self.clock.state, Paused)
+
+        self.clock.toggle()
+        self.assertIsInstance(self.clock.state, Playing)
+
+        self.clock.toggle()
+        self.assertIsInstance(self.clock.state, Paused)
+
+    def test_state_notification(self) -> None:
+        """Перевіряє сповіщення підписника про зміну стану."""
+        callback = Mock()
+
+        self.clock.subscribe("state", callback)
+        self.clock.toggle()
+
+        callback.assert_called_once_with(self.clock.state)
+
+    def test_tick_notification(self) -> None:
+        """Перевіряє сповіщення підписника про оновлення часу."""
+        callback = Mock()
+
+        self.clock.subscribe("tick", callback)
+        self.clock.set_time(500)
+
+        callback.assert_called_once_with(500)
+
+    def test_midnight_transition(self) -> None:
+        """Перевіряє зміну дня тижня після опівночі."""
+        self.clock.set_time(1470)
+
+        self.assertEqual(self.clock.time, 30)
+        self.assertEqual(self.clock.weekday, 1)
+
+class TestPositionsAt(unittest.TestCase):
+    """Тести визначення координат активних рейсів без GUI."""
+
+    def setUp(self) -> None:
+        """Створює тестову мережу з двома зупинками та одним рейсом."""
+        self.net = Network()
+
+        self.net.add_node(Stop("s1", "Старт", 50.45, 30.50))
+        self.net.add_node(Stop("s2", "Фініш", 50.46, 30.52))
+
+        route = Route("r1", "10", Bus(), ["s1", "s2"])
+        self.net.add_route(route)
+
+        self.net.add_trip(
+            Trip(
+                "t1", route, 480, "w",
+                [("s1", 480, 480), ("s2", 490, 490)]
+            )
+        )
+
+    def test_midpoint(self) -> None:
+        """Перевіряє координати транспорту на середині перегону."""
+        positions = list(positions_at(self.net, 485, 0))
+
+        self.assertEqual(len(positions), 1)
+
+        trip, position = positions[0]
+
+        self.assertEqual(trip.trip_id, "t1")
+        self.assertAlmostEqual(position[0], 30.51)
+        self.assertAlmostEqual(position[1], 50.455)
+
+    def test_before_departure(self) -> None:
+        """Перевіряє відсутність активних рейсів до відправлення."""
+        positions = list(positions_at(self.net, 479, 0))
+
+        self.assertEqual(positions, [])
+
+        
 if __name__ == "__main__":
     unittest.main()
 
