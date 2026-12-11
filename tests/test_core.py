@@ -1,10 +1,13 @@
+import tempfile
 import unittest
-import numpy as np
+from pathlib import Path
+from unittest.mock import patch
 
+import numpy as np
+from matplotlib.figure import Figure
+
+from scripts.benchmark import save_results
 from src.citymove.core import (
-    generate_radial_ring_network,
-    verify_synthetic_network,
-    generate_transfer_benchmark_network,
     format_benchmark_report,
     build_graph,
     shortest_path_from,
@@ -21,6 +24,8 @@ from src.citymove.core import (
     all_pairs_dijkstra,
     compare_floyd_warshall_vs_dijkstra,
     TransportRouter,
+    TransportGraph,
+    Leg,
     active_trips,
     walking_matrix,
     distance_matrix,
@@ -29,6 +34,9 @@ from src.citymove.core import (
     coverage_all,
     isochrone_stops,
 )
+from src.citymove.core.allpairs import FloydWarshall, RepeatedDijkstra, compare
+from src.citymove.core.benchmark import run_benchmark
+from src.citymove.dataio import RadialRingBuilder
 from src.citymove.domain import (
     Stop,
     Bus,
@@ -39,6 +47,12 @@ from src.citymove.domain import (
     RouteNotFoundError,
     DisconnectedNetworkError,
     ServiceCalendar,
+)
+from tests.factories import (
+    generate_radial_ring_network,
+    generate_transfer_benchmark_network,
+    make_walking_transfer_network,
+    verify_synthetic_network,
 )
 
 def make_network(trips: list[tuple[str, list[tuple[str, int, int]]]]) -> Network:
@@ -527,6 +541,181 @@ class TestIsochronesAndWeekday(unittest.TestCase):
         a, d = self.idx["A"], self.idx["D"]
         self.assertTrue(np.isfinite(dist[a, d]))
         self.assertGreater(dist[a, d], 20.0)
+
+
+class TestTransportGraphAndWalking(unittest.TestCase):
+    def test_zero_minute_walk_connects_distinct_stops_and_keeps_legacy_legs(self):
+        network = make_walking_transfer_network()
+        graph = TransportGraph(network, max_walk_m=200)
+        b, c = graph.stop_to_idx["B"], graph.stop_to_idx["C"]
+        self.assertEqual(graph.walks[b], [(c, 0.0)])
+        with self.assertRaises(RouteNotFoundError):
+            find_journey(network, "A", "D", 480)
+        journey = find_journey(network, "A", "D", 480, penalty=5, max_walk_m=200)
+        self.assertEqual(journey.legs[1], (None, "B", "C", 490, 490))
+        self.assertIsInstance(journey.legs[1], Leg)
+        self.assertEqual((journey.arrival, journey.cost, journey.transfers), (505, 510, 1))
+
+    def test_first_boarding_after_walking_has_no_transfer_penalty(self):
+        journey = find_journey(make_walking_transfer_network(), "B", "D", 490,
+                               penalty=5, max_walk_m=200)
+        self.assertIsNone(journey.legs[0].trip_id)
+        self.assertEqual((journey.arrival, journey.cost, journey.transfers), (505, 505, 0))
+
+    def test_earlier_walk_with_higher_penalty_can_catch_last_departure(self):
+        network = Network()
+        for sid, lat in (("O", 50.00), ("X", 50.02), ("A", 50.04),
+                         ("B", 50.04), ("D", 50.06)):
+            network.add_node(Stop(sid, sid, lat, 30))
+        for name, start, end, departure, arrival in (
+            ("early_1", "O", "X", 0, 1), ("early_2", "X", "A", 1, 2),
+            ("late", "O", "A", 0, 4), ("last", "B", "D", 3, 10),
+        ):
+            route = Route(name, name, Bus(), [start, end])
+            network.add_route(route)
+            network.add_trip(Trip(name, route, departure, "daily", [
+                (start, departure, departure), (end, arrival, arrival),
+            ]))
+        journey = find_journey(network, "O", "D", 0, penalty=10, max_walk_m=200)
+        self.assertEqual((journey.arrival, journey.cost, journey.transfers), (10, 30, 2))
+
+    def test_router_reuses_graph_and_updates_it_after_a_new_trip(self):
+        network = make_walking_transfer_network()
+        with patch("src.citymove.core.routing.TransportGraph", wraps=TransportGraph) as build:
+            router = TransportRouter(network, max_walk_m=200)
+            self.assertEqual(router.journey("A", "D", 480).arrival, 505)
+            self.assertEqual(router.journey("A", "D", 479).arrival, 505)
+            self.assertEqual(build.call_count, 1)
+            network.add_trip(Trip("fast", network.routes["t2"], 491, "daily", [
+                ("C", 491, 491), ("D", 496, 496),
+            ]))
+            self.assertEqual(router.journey("A", "D", 480).arrival, 496)
+            self.assertEqual(build.call_count, 2)
+
+    def test_replaced_trip_uses_new_schedule_even_with_stale_edges(self):
+        network = make_walking_transfer_network()
+        router = TransportRouter(network, max_walk_m=200)
+        old = network.trips["t2"]
+        network.trips["t2"] = Trip(old.trip_id, old.route, 495, old.service_id, [
+            ("C", 495, 495), ("D", 500, 500),
+        ])
+        self.assertEqual(find_journey(network, "A", "D", 480, max_walk_m=200).arrival, 500)
+        self.assertEqual(router.journey("A", "D", 480).arrival, 500)
+
+    def test_nonfinite_departure_is_rejected(self):
+        router = TransportRouter(make_walking_transfer_network(), max_walk_m=200)
+        for invalid in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                router.journey("A", "D", invalid)
+
+    def test_strategies_share_matrix_and_isochrone_accepts_graph(self):
+        network = make_walking_transfer_network()
+        graph = TransportGraph(network, max_walk_m=200)
+        _, distances = distance_matrix(network, max_walk_m=200)
+        times, same = compare(distances, (FloydWarshall(), RepeatedDijkstra()))
+        self.assertTrue(same)
+        self.assertEqual(set(times), {"Флойд–Воршелл", "Дейкстра × N"})
+        self.assertEqual(isochrone_stops(graph, distances, "A", 15), ["A", "B", "C"])
+
+    def test_strategies_agree_on_random_directed_graph_with_isolated_stop(self):
+        rng = np.random.default_rng(42)
+        matrix = rng.integers(1, 20, size=(30, 30)).astype(float)
+        matrix[rng.random((30, 30)) < 0.8] = np.inf
+        matrix[-1, :] = matrix[:, -1] = np.inf
+        np.fill_diagonal(matrix, 0)
+        floyd, dijkstra = FloydWarshall(), RepeatedDijkstra()
+        _, same = compare(matrix, (floyd, dijkstra), exact=True)
+        self.assertTrue(same)
+        self.assertTrue(np.isinf(floyd.compute(matrix)[0, -1]))
+
+
+class TestSizeBenchmark(unittest.TestCase):
+    @staticmethod
+    def _network(size: int) -> Network:
+        return RadialRingBuilder().stops(size).spokes(3).ring_routes(1).headway(60).build()
+
+    def test_reports_both_algorithms_for_each_size(self):
+        rows = run_benchmark({20: self._network(20), 10: self._network(10)})
+        self.assertEqual([(row["stops"], row["algorithm"]) for row in rows], [
+            (10, "Флойд–Воршелл"), (10, "Дейкстра × N"),
+            (20, "Флойд–Воршелл"), (20, "Дейкстра × N"),
+        ])
+        self.assertTrue(all(row["same"] and row["seconds"] >= 0 for row in rows))
+
+    def test_empty_network_mapping_is_rejected(self):
+        with self.assertRaises(ValueError):
+            run_benchmark({})
+
+    def test_size_label_must_match_network(self):
+        with self.assertRaises(ValueError):
+            run_benchmark({20: self._network(10)})
+
+    def test_floyd_can_use_float32_without_mutating_input(self):
+        base = np.array([[0, 2, 10], [np.inf, 0, 3], [np.inf, np.inf, 0]])
+        result = floyd_warshall_matrix(base, dtype=np.float32)
+        self.assertEqual(result.dtype, np.float32)
+        self.assertEqual(result[0, 2], 5)
+        self.assertEqual(base[0, 2], 10)
+        self.assertEqual(floyd_warshall_matrix(base).dtype, np.float64)
+
+    def test_large_integer_weights_do_not_lose_precision(self):
+        network = Network()
+        for stop_id in "ABC":
+            network.add_node(Stop(stop_id, stop_id, 0, 0))
+        route = Route("long", "1", Bus(), list("ABC"))
+        network.add_route(route)
+        limit = 2**24
+        times = [("A", 0, 0), ("B", limit, limit), ("C", limit + 1, limit + 1)]
+        network.add_trip(Trip("t", route, 0, "daily", times))
+
+        self.assertTrue(all(row["same"] for row in run_benchmark({3: network})))
+
+    def test_floyd_rejects_integer_result_dtype(self):
+        base = np.array([[0, np.inf], [np.inf, 0]])
+        with self.assertRaises(ValueError):
+            floyd_warshall_matrix(base, dtype=np.int64)
+
+
+class TestBenchmarkOutput(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.output = Path(temporary.name)
+        self.csv = self.output / "benchmark.csv"
+        self.png = self.output / "img" / "6_benchmark.png"
+        self.png.parent.mkdir()
+        self.csv.write_bytes(b"previous csv")
+        self.png.write_bytes(b"previous png")
+        self.rows = run_benchmark({1: self._single_stop_network()})
+
+    @staticmethod
+    def _single_stop_network() -> Network:
+        network = Network()
+        network.add_node(Stop("A", "A", 0, 0))
+        return network
+
+    def test_chart_failure_keeps_previous_results(self):
+        with patch.object(Figure, "savefig", side_effect=PermissionError("PNG зайнятий")):
+            with self.assertRaises(PermissionError):
+                save_results(self.rows, self.output)
+
+        self.assertEqual(self.csv.read_bytes(), b"previous csv")
+        self.assertEqual(self.png.read_bytes(), b"previous png")
+
+    def test_csv_replace_failure_restores_previous_chart(self):
+        replace = Path.replace
+
+        def fail_csv_replace(source, target):
+            if Path(target) == self.csv:
+                raise PermissionError("CSV зайнятий")
+            return replace(source, target)
+
+        with patch.object(Path, "replace", fail_csv_replace):
+            with self.assertRaises(PermissionError):
+                save_results(self.rows, self.output)
+
+        self.assertEqual(self.csv.read_bytes(), b"previous csv")
+        self.assertEqual(self.png.read_bytes(), b"previous png")
 
 
 if __name__ == '__main__':

@@ -47,6 +47,7 @@ from src.citymove.analytics import (
 )
 from matplotlib.figure import Figure
 from run_tests import NOTEBOOK, nbconvert_available, run_notebook
+from tests.factories import make_walking_transfer_network
 
 
 class TestAnalytics(unittest.TestCase):
@@ -423,6 +424,13 @@ class TestSprint2AnalyticsPipeline(unittest.TestCase):
 
 
 class TestSprint2ChartsWeek6(unittest.TestCase):
+    def test_static_heatmap_uses_walking_links(self):
+        frames = NetworkFrames(make_walking_transfer_network())
+        chart = TravelTimeHeatmapChart(frames, "A", max_walk_m=200)
+        times = chart._prepare_data().set_index("stop_id")["travel_min"]
+        self.assertEqual(times["D"], 20)
+        self.assertIn("без часу очікування", chart.title)
+
     """Тести графіків часово-просторової діаграми і теплокарти, ф також патерну Template Method."""
 
     def setUp(self):

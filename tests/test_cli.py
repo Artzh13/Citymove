@@ -5,9 +5,11 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.citymove.cli import create_parser, main, parse_time, format_time, DEFAULT_FEED, DEFAULT_PENALTY, CONFIG
 from src.citymove.infra import timed, log_call, memoize
+from tests.factories import make_walking_transfer_network
 
 MINI_FEED = str(Path(__file__).parent / "fixtures" / "mini_gtfs")
 
@@ -89,6 +91,13 @@ class TestTimeHelpers(unittest.TestCase):
 
 
 class TestCliEndToEnd(unittest.TestCase):
+    def test_route_walk_flag_prints_walking_leg(self) -> None:
+        with patch("src.citymove.cli.load_network", return_value=make_walking_transfer_network()):
+            code, output, errors = run_cli("route", "--from", "A", "--to", "D",
+                                           "--time", "08:00", "--walk")
+        self.assertEqual(code, 0, errors)
+        self.assertIn("Пішки", output)
+
     """наскрізні тести команд на мініатюрному фіді tests/fixtures/mini_gtfs"""
 
     def test_route_with_transfer(self) -> None:

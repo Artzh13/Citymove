@@ -46,7 +46,7 @@ def main() -> int:
         "1_headways": CHARTS["headways"](route_headways(list(network.trips.values()), service_ids=weekday)),
         "2_busiest": CHARTS["busiest"](busiest_stops(network, top=10)),
         "3_timespace": CHARTS["timespace"](frames, top_route, service_ids=weekday, max_trips=20),
-        "4_heatmap": CHARTS["heatmap"](frames, center, time_0=480.0, penalty=5.0),
+        "4_heatmap": CHARTS["heatmap"](frames, center, max_walk_m=400),
     }
     figures = {name: chart.build() for name, chart in charts.items()}
     figures["5_weekday_vs_weekend"] = plot_scenario_hourly_comparison(frames, weekday, weekend)

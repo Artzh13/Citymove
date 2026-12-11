@@ -494,6 +494,12 @@ class Network:
         self.calendar: ServiceCalendar = ServiceCalendar()
 
         self.edges: dict[str, list[Edge]] = {}
+        self._routing_version = 0
+
+    @property
+    def routing_version(self) -> int:
+        """Версія зупинок і рейсів для оновлення збереженого графа."""
+        return getattr(self, "_routing_version", 0)
 
     # ── протокол контейнера ──
 
@@ -530,6 +536,7 @@ class Network:
             raise DuplicateEntityError("Зупинка", stop.stop_id)
         self.stops[stop.stop_id] = stop
         self.edges.setdefault(stop.stop_id, [])
+        self._routing_version = self.routing_version + 1
 
     def add_route(self, route: Route) -> None:
         """
@@ -563,6 +570,7 @@ class Network:
         self.trips[trip.trip_id] = trip
         for from_stop, edge in trip.edges():
             insort(self.edges.setdefault(from_stop, []), edge, key=lambda e: e[1])
+        self._routing_version = self.routing_version + 1
 
     def _require_stops(self, stop_ids) -> None:
         """Викидає StopNotFoundError для першої зупинки, якої немає в мережі."""
@@ -651,6 +659,7 @@ class Network:
         # прибираємо вхідні ребра та ребра видалених рейсів, щоб у графі не лишилось «висячих» trip_id
         for from_stop, edges in self.edges.items():
             self.edges[from_stop] = [e for e in edges if e[0] != stop_id and e[3] not in removed_trips]
+        self._routing_version = self.routing_version + 1
 
     def copy(self) -> 'Network':
         """Повертає незалежну глибоку копію мережі (Prototype) для сценарного аналізу."""
