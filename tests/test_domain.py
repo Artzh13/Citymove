@@ -14,6 +14,9 @@ from src.citymove.domain import (
     Tram,
     DuplicateEntityError,
     NetworkError,
+    TransportFactory,
+    network_to_dict,
+    network_from_dict,
 )
 
 class TestDomain(unittest.TestCase):
@@ -413,6 +416,53 @@ class TestSchedule(unittest.TestCase):
         self.assertEqual(self.schedule.active_trips(496, 0), [])
         self.assertEqual(self.schedule.active_trips(35, 0), [self.night, self.early])
         self.assertEqual(self.schedule.active_trips(35, 1), [self.early])
+
+
+class TestSerializationAndFactory(unittest.TestCase):
+    def _build_sample_network(self) -> Network:
+        net = Network(transfer_time=4)
+        net.timezone = "Europe/Kyiv"
+        net.calendar = ServiceCalendar({"wd": {0, 1, 2, 3, 4}, "we": {5, 6}})
+        net.add_node(Stop("s1", "Вокзал", 50.44, 30.49))
+        net.add_node(Stop("s2", "Центр", 50.45, 30.52))
+        route = Route("r1", "10", TransportFactory.get("bus"), ["s1", "s2"])
+        net.add_route(route)
+        net.add_trip(Trip("t1", route, 480, "wd", [("s1", 480, 480), ("s2", 495, 495)]))
+        return net
+
+    def test_transport_factory_flyweight_and_gtfs(self):
+        self.assertIs(TransportFactory.get("bus"), TransportFactory.get("bus"))
+        self.assertIs(TransportFactory.from_gtfs("0"), TransportFactory.get("tram"))
+        self.assertIs(TransportFactory.from_gtfs("unknown"), TransportFactory.get("bus"))
+        with self.assertRaises(ValueError):
+            TransportFactory.get("helicopter")
+
+    def test_network_json_roundtrip_and_no_duplicates(self):
+        net = self._build_sample_network()
+        data = network_to_dict(net)
+        restored = network_from_dict(data)
+
+        self.assertEqual(network_to_dict(restored), data)
+        self.assertEqual(restored.edges, net.edges)
+        self.assertEqual(restored.timezone, "Europe/Kyiv")
+        self.assertEqual(restored.calendar.services_on(0), {"wd"})
+        self.assertIs(restored.trips["t1"].route, restored.routes["r1"])
+        self.assertIs(restored.routes["r1"].transport, TransportFactory.get("bus"))
+
+    def test_network_from_dict_invalid_format_raises_schedule_error(self):
+        with self.assertRaises(ScheduleError):
+            network_from_dict({"format": "other", "version": 1})
+        with self.assertRaises(ScheduleError):
+            network_from_dict({"format": "citymove-network", "version": 99})
+
+    def test_network_copy_is_independent(self):
+        net = self._build_sample_network()
+        cloned = net.copy()
+        cloned.add_node(Stop("s3", "Нова", 50.46, 30.55))
+
+        self.assertIn("s3", cloned)
+        self.assertNotIn("s3", net)
+        self.assertIs(cloned.routes["r1"].transport, net.routes["r1"].transport)
 
 
 if __name__ == '__main__':
