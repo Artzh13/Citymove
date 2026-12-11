@@ -218,3 +218,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# macOS, кеш мережі та експорт
+.DS_Store
+*.pkl
+data/cache/

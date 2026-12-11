@@ -2,16 +2,25 @@
 Модуль графічного інтерфейсу (GUI) на основі бібліотеки tkinter.
 
 Забезпечує інтерактивне полотно для візуалізації міської транспортної мережі,
-масштабування, панорамування, фільтрацію за видами транспорту та перегляд деталей зупинок.
+масштабування, панорамування, фільтрацію за видами транспорту, побудову маршруту
+кліком по парі зупинок і анімацію руху транспорту за розкладом.
+
+Запуск однією командою з кореня репозиторію:
+    python -m src.citymove.ui                      # фід із config.json
+    python -m src.citymove.ui --feed data/gtfs_kyiv.zip
+    python -m src.citymove.cli gui                 # те саме через CLI
 """
 
+import argparse
 import math
+import sys
 import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
-from .core import Journey, find_journey
-from .domain import Network, NetworkError, Route, Stop, Trip
+from .core import Journey, TransportRouter
+from .domain import Network, NetworkError, Route, ScheduleError, Stop, Trip, hhmm_to_minutes
+from .infra import Settings, logger, memoize, setup_logging
 
 # Палітра кольорів та стилів транспорту (сучасна, контрастна)
 TRANSPORT_STYLES: dict[str, dict[str, Any]] = {
@@ -31,6 +40,22 @@ HIGHLIGHT_ROUTE_COLOR: str = "#dc2626"
 JOURNEY_COLOR: str = "#7c3aed"
 ORIGIN_COLOR: str = "#16a34a"
 LABEL_COLOR: str = "#0f172a"
+
+# Назви видів транспорту в множині для бічної панелі («Трамвай» -> «Трамваї»)
+TRANSPORT_PLURALS: dict[str, str] = {
+    "Метро": "Метро",
+    "Трамвай": "Трамваї",
+    "Тролейбус": "Тролейбуси",
+    "Автобус": "Автобуси",
+}
+WEEKDAY_NAMES: tuple[str, ...] = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд")
+HINT_TEXT = ("💡 Клікніть на зупинку для перегляду маршрутів або оберіть пару зупинок "
+             "(звідки -> куди) для пошуку шляху.")
+
+
+def transport_name(route: Route) -> str:
+    """Назва виду транспорту маршруту («Автобус», «Трамвай»…) або порожній рядок."""
+    return route.transport.name() if hasattr(route.transport, "name") else ""
 
 
 def compute_trip_position(
@@ -350,6 +375,10 @@ class NetworkCanvas(tk.Canvas):
         width: int = 850,
         height: int = 650,
         bg: str = CANVAS_BG,
+        *,
+        max_walk_m: float = 0,
+        walk_kmh: float = 4.5,
+        transfer_penalty: float = 5.0,
         **kwargs: Any,
     ) -> None:
         """
@@ -360,11 +389,18 @@ class NetworkCanvas(tk.Canvas):
         :param width: початкова ширина полотна в пікселях.
         :param height: початкова висота полотна в пікселях.
         :param bg: колір тла полотна.
+        :param max_walk_m: найбільша відстань пішохідного переходу (0 — без переходів).
+        :param walk_kmh: швидкість ходьби, км/год.
+        :param transfer_penalty: штраф за пересадку у хвилинах.
         """
         super().__init__(master, width=width, height=height, bg=bg, **kwargs)
         self.width = width
         self.height = height
         self.network: Network | None = network
+        self._router: TransportRouter | None = None
+        self._max_walk_m = max_walk_m
+        self._walk_kmh = walk_kmh
+        self._cached_journey = None  # memoize-обгортка над пошуком; створюється в _reset_router()
 
         self.padding: float = 35.0
         self.scale: float = 1.0
@@ -384,7 +420,7 @@ class NetworkCanvas(tk.Canvas):
         self.current_journey: Journey | None = None
         self.route_error: str | None = None
         self.departure_time: float = 480.0
-        self.transfer_penalty: float = 5.0
+        self.transfer_penalty: float = float(transfer_penalty)
         self.on_stop_select: Any = None
         self.on_stop_hover: Any = None
         self.on_journey_change: Any = None
@@ -443,6 +479,7 @@ class NetworkCanvas(tk.Canvas):
         :param network: об'єкт Network.
         """
         self.network = network
+        self._reset_router()
         self.selected_stop_id = None
         self.hovered_stop_id = None
         self.origin_stop_id = None
@@ -485,6 +522,53 @@ class NetworkCanvas(tk.Canvas):
         self._compute_bounds()
         self.reset_view()
 
+    def _reset_router(self) -> None:
+        """
+        Створює роутер для поточної мережі та новий кеш знайдених шляхів.
+
+        Роутер будує граф один раз; повторні запити з тими самими аргументами
+        (зупинки, час, штраф, день) повертаються з кешу ``@memoize`` без нового пошуку.
+        """
+        self._router = None
+        self._cached_journey = None
+        if self.network is None:
+            return
+        self._router = TransportRouter(self.network, max_walk_m=self._max_walk_m,
+                                       walk_kmh=self._walk_kmh)
+        router = self._router
+
+        @memoize(maxsize=512)
+        def search(origin_id: str, dest_id: str, time_0: float, penalty: float,
+                   weekday: int | None) -> Journey:
+            router.weekday = weekday  # TransportRouter сам перебудує граф під інший день
+            return router.journey(origin_id, dest_id, time_0, penalty)
+
+        self._cached_journey = search
+
+    def clear_route_cache(self) -> None:
+        """Очищає кеш знайдених шляхів (наприклад, після ручної зміни мережі)."""
+        if self._cached_journey is not None:
+            self._cached_journey.cache_clear()
+
+    @property
+    def weekday(self) -> int:
+        """День тижня симуляції й пошуку маршруту (0 — понеділок, 6 — неділя)."""
+        return self.clock.weekday
+
+    def set_weekday(self, weekday: int) -> None:
+        """
+        Задає день тижня: рух транспорту й пошук шляху враховують лише рейси цього дня.
+
+        Якщо вибрано пару зупинок, шлях перебудовується для нового дня.
+
+        :raises ValueError: якщо weekday не в діапазоні 0..6.
+        """
+        if isinstance(weekday, bool) or not isinstance(weekday, int) or not 0 <= weekday <= 6:
+            raise ValueError(f"День тижня має бути цілим від 0 до 6, отримано: {weekday!r}")
+        self.clock.weekday = weekday
+        self.draw_vehicles()
+        if self.origin_stop_id and self.destination_stop_id:
+            self.find_route(self.origin_stop_id, self.destination_stop_id)
 
     def _compute_bounds(self) -> None:
         """Обчислює крайні координати (bounding box) для зупинок мережі."""
@@ -643,17 +727,17 @@ class NetworkCanvas(tk.Canvas):
         # 1. Сортуємо маршрути за пріоритетом шарів (Автобуси знизу, Трамваї та Метро зверху)
         sorted_routes = sorted(
             self.network.routes.values(),
-            key=lambda r: TRANSPORT_STYLES.get(r.transport.name() if hasattr(r.transport, "name") else "", DEFAULT_STYLE)["z"],
+            key=lambda r: TRANSPORT_STYLES.get(transport_name(r), DEFAULT_STYLE)["z"],
         )
 
         # 2. Малюємо лінії маршрутів з урахуванням усіх варіантів рейсів
         for route in sorted_routes:
-            transport_name = route.transport.name() if hasattr(route.transport, "name") else ""
+            kind = transport_name(route)
 
-            if transport_name and transport_name not in self.enabled_transports:
+            if kind and kind not in self.enabled_transports:
                 continue
 
-            style = TRANSPORT_STYLES.get(transport_name, DEFAULT_STYLE)
+            style = TRANSPORT_STYLES.get(kind, DEFAULT_STYLE)
             is_active = route.route_id in active_route_ids
 
             line_color = HIGHLIGHT_ROUTE_COLOR if is_active else style["color"]
@@ -684,7 +768,8 @@ class NetworkCanvas(tk.Canvas):
                     )
         # 2.1. Підсвічуємо знайдений найкоротший шлях (якщо вибрана пара зупинок)
         if self.current_journey:
-            for leg_idx, (trip_id, frm_id, to_id, _dep, _arr) in enumerate(self.current_journey.legs):
+            for leg_idx, leg in enumerate(self.current_journey.legs):
+                trip_id, frm_id, to_id, _dep, _arr = leg
                 leg_coords = self._extract_leg_coords(trip_id, frm_id, to_id)
                 if len(leg_coords) >= 4:
                     self.create_line(
@@ -693,6 +778,7 @@ class NetworkCanvas(tk.Canvas):
                         width=5.5,
                         capstyle=tk.ROUND,
                         joinstyle=tk.ROUND,
+                        dash=(6, 4) if trip_id is None else (),
                         tags=("journey", "journey_leg", f"journey_leg_{leg_idx}"),
                     )
 
@@ -705,7 +791,7 @@ class NetworkCanvas(tk.Canvas):
             for sid, stop in self.network.stops.items()
             if not self.stop_routes.get(sid)
             or any(
-                (r.transport.name() if hasattr(r.transport, "name") else "") in self.enabled_transports
+                transport_name(r) in self.enabled_transports
                 for r in self.stop_routes[sid]
             )
         ]
@@ -775,7 +861,8 @@ class NetworkCanvas(tk.Canvas):
                 if stop.name in drawn_names:
                     # Створюємо прихований підпис для збереження тегів тестування
                     self.create_text(
-                        x, y, text=stop.name, state=tk.HIDDEN, tags=("stop_label", f"label_{stop_id}")
+                        x, y, text=stop.name, state=tk.HIDDEN,
+                        tags=("stop_label", f"label_{stop_id}")
                     )
                     continue
                 drawn_names.add(stop.name)
@@ -994,16 +1081,30 @@ class NetworkCanvas(tk.Canvas):
         return self.show_labels
 
     def _find_stop_at(self, x: float, y: float, tolerance: float = 7.0) -> Stop | None:
-        """Шукає зупинку поблизу координат (x, y) полотна."""
+        """
+        Шукає найближчу до точки (x, y) зупинку в межах tolerance пікселів.
+
+        Береться саме найближча, бо на дрібному масштабі кружечки сусідніх зупинок
+        перекриваються (у київському фіді є зупинки з однаковими координатами).
+        """
         if not self.network:
             return None
+        best: Stop | None = None
+        best_d = float("inf")
         items = self.find_overlapping(x - tolerance, y - tolerance, x + tolerance, y + tolerance)
         for item in items:
-            for tag in self.gettags(item):
-                if tag.startswith("stop_"):
-                    sid = tag[5:]
-                    return self.network.stops.get(sid)
-        return None
+            tags = self.gettags(item)
+            if "stop" not in tags:
+                continue
+            stop = next((self.network.stops.get(t[5:]) for t in tags
+                         if t.startswith("stop_") and t[5:] in self.network.stops), None)
+            if stop is None:
+                continue
+            x1, y1, x2, y2 = self.coords(item)
+            d = ((x1 + x2) / 2.0 - x) ** 2 + ((y1 + y2) / 2.0 - y) ** 2
+            if d < best_d:
+                best, best_d = stop, d
+        return best
 
     def _on_mouse_down(self, event: tk.Event) -> None:
         self._drag_start_x = float(event.x)
@@ -1019,12 +1120,12 @@ class NetworkCanvas(tk.Canvas):
             self._drag_start_y = float(event.y)
             self.pan(dx, dy)
 
-    def _extract_leg_coords(self, trip_id: str, frm_id: str, to_id: str) -> list[float]:
+    def _extract_leg_coords(self, trip_id: str | None, frm_id: str, to_id: str) -> list[float]:
         """Повертає екранні координати послідовності зупинок для ділянки рейсу."""
         if not self.network:
             return []
         stop_ids = [frm_id, to_id]
-        trip = self.network.trips.get(trip_id)
+        trip = self.network.trips.get(trip_id) if trip_id is not None else None
         if trip:
             seq = [sid for sid, _arr, _dep in trip.stop_times]
             if frm_id in seq:
@@ -1059,9 +1160,13 @@ class NetworkCanvas(tk.Canvas):
             dep = self.departure_time if departure_time is None else departure_time
             pen = self.transfer_penalty if penalty is None else penalty
             try:
-                self.current_journey = find_journey(self.network, origin_id, dest_id, dep, pen)
+                if self._router is None or self._router.network is not self.network:
+                    self._reset_router()
+                self.current_journey = self._cached_journey(origin_id, dest_id, float(dep),
+                                                            float(pen), self.weekday)
             except (NetworkError, ValueError) as exc:
                 self.route_error = str(exc)
+                logger.warning("Шлях %s -> %s не знайдено: %s", origin_id, dest_id, exc)
 
         self.draw_network()
         if callable(self.on_journey_change):
@@ -1091,7 +1196,9 @@ class NetworkCanvas(tk.Canvas):
             return None
 
         stop = self.network.stops[stop_id]
-        if self.origin_stop_id is None or self.destination_stop_id is not None or stop_id == self.origin_stop_id:
+        starts_new_pair = (self.origin_stop_id is None or self.destination_stop_id is not None
+                           or stop_id == self.origin_stop_id)
+        if starts_new_pair:
             self.origin_stop_id = stop_id
             self.destination_stop_id = None
             self.selected_stop_id = stop_id
@@ -1139,7 +1246,16 @@ class NetworkCanvas(tk.Canvas):
 class MainWindow(tk.Tk):
     """Головне графічне вікно застосунку CityMove."""
 
-    def __init__(self, network: Network | None = None) -> None:
+    def __init__(self, network: Network | None = None, *, max_walk_m: float = 0,
+                 walk_kmh: float = 4.5, transfer_penalty: float = 5.0) -> None:
+        """
+        Створює вікно з полотном, панелями керування й бічною панеллю.
+
+        :param network: мережа для відображення (None — порожнє полотно).
+        :param max_walk_m: найбільша відстань пішохідного переходу при пошуку шляху.
+        :param walk_kmh: швидкість ходьби, км/год.
+        :param transfer_penalty: штраф за пересадку у хвилинах.
+        """
         super().__init__()
         self.title("CityMove — Карта міської транспортної мережі")
         self.geometry("1050x720")
@@ -1147,11 +1263,11 @@ class MainWindow(tk.Tk):
 
         # Контейнер для полотна та бічної панелі деталей
         main_container = ttk.Frame(self)
-        self.canvas = NetworkCanvas(main_container, network=network)
+        self.canvas = NetworkCanvas(main_container, network=network, max_walk_m=max_walk_m,
+                                    walk_kmh=walk_kmh, transfer_penalty=transfer_penalty)
         self.canvas.on_stop_hover = self._on_stop_hover
         self.canvas.on_stop_select = self._on_stop_select
         self.canvas.on_journey_change = self._on_journey_change
-        
 
         self._create_toolbar()
         self._create_animation_bar()
@@ -1187,7 +1303,8 @@ class MainWindow(tk.Tk):
 
         # Фільтри видів транспорту
         self._filter_vars: dict[str, tk.BooleanVar] = {}
-        transport_icons = {"Трамвай": "🚋 Трамваї", "Тролейбус": "🚎 Тролейбуси", "Автобус": "🚌 Автобуси"}
+        transport_icons = {"Трамвай": "🚋 Трамваї", "Тролейбус": "🚎 Тролейбуси",
+                           "Автобус": "🚌 Автобуси"}
 
         for t_name, label in transport_icons.items():
             var = tk.BooleanVar(value=True)
@@ -1216,7 +1333,8 @@ class MainWindow(tk.Tk):
         time_entry.pack(side=tk.LEFT, padx=2)
         time_entry.bind("<Return>", lambda _e: self._apply_time())
 
-        btn_clear_route = ttk.Button(toolbar, text="✖ Скинути шлях", command=self.canvas.clear_route)
+        btn_clear_route = ttk.Button(toolbar, text="✖ Скинути шлях",
+                                     command=self.canvas.clear_route)
         btn_clear_route.pack(side=tk.LEFT, padx=4)
 
     def _create_animation_bar(self) -> None:
@@ -1247,7 +1365,8 @@ class MainWindow(tk.Tk):
         )
         self.speed_scale.pack(side=tk.LEFT, padx=(0, 6))
 
-        self._speed_label = ttk.Label(anim_bar, text=f"{self.canvas.animation_speed:.1f} хв/с", width=9)
+        self._speed_label = ttk.Label(anim_bar, text=f"{self.canvas.animation_speed:.1f} хв/с",
+                                      width=9)
         self._speed_label.pack(side=tk.LEFT, padx=(0, 12))
 
         self._sim_time_label = ttk.Label(
@@ -1255,7 +1374,19 @@ class MainWindow(tk.Tk):
             text=f"🕒 {self._format_minutes(self.canvas.sim_time)}",
             font=("TkDefaultFont", 10, "bold"),
         )
-        self._sim_time_label.pack(side=tk.LEFT)
+        self._sim_time_label.pack(side=tk.LEFT, padx=(0, 12))
+
+        # День тижня: впливає і на рух транспорту, і на пошук шляху (календар рейсів)
+        ttk.Label(anim_bar, text="День:").pack(side=tk.LEFT, padx=(0, 4))
+        self._weekday_var = tk.StringVar(value=WEEKDAY_NAMES[self.canvas.weekday])
+        self.weekday_box = ttk.Combobox(anim_bar, textvariable=self._weekday_var,
+                                        values=WEEKDAY_NAMES, width=4, state="readonly")
+        self.weekday_box.pack(side=tk.LEFT)
+        self.weekday_box.bind("<<ComboboxSelected>>", lambda _e: self._on_weekday_change())
+
+    def _on_weekday_change(self) -> None:
+        """Застосовує вибраний у списку день тижня до симуляції та пошуку шляху."""
+        self.canvas.set_weekday(WEEKDAY_NAMES.index(self._weekday_var.get()))
 
     def _toggle_animation(self) -> None:
         """Перемикає поточний стан годинника симуляції."""
@@ -1291,6 +1422,10 @@ class MainWindow(tk.Tk):
             self._sim_time_label.config(
                 text=f"🕒 {self._format_minutes(sim_time)}"
             )
+        # після опівночі симуляції день тижня змінюється — показуємо новий
+        day_name = WEEKDAY_NAMES[self.canvas.weekday]
+        if hasattr(self, "_weekday_var") and self._weekday_var.get() != day_name:
+            self._weekday_var.set(day_name)
 
     def destroy(self) -> None:
         """
@@ -1313,7 +1448,8 @@ class MainWindow(tk.Tk):
         self.side_panel = ttk.Frame(parent, width=240, padding=10)
         self.side_panel.pack(side=tk.RIGHT, fill=tk.Y)
 
-        title = ttk.Label(self.side_panel, text="Деталі зупинки / поїздки", font=("TkDefaultFont", 11, "bold"))
+        title = ttk.Label(self.side_panel, text="Деталі зупинки / поїздки",
+                          font=("TkDefaultFont", 11, "bold"))
         title.pack(anchor=tk.W, pady=(0, 6))
 
         self.info_text = tk.Text(
@@ -1329,10 +1465,7 @@ class MainWindow(tk.Tk):
             pady=8,
         )
         self.info_text.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        self.info_text.insert(
-            tk.END,
-            "💡 Клікніть на зупинку для перегляду маршрутів або оберіть пару зупинок (звідки -> куди) для пошуку шляху."
-        )
+        self.info_text.insert(tk.END, HINT_TEXT)
         self.info_text.config(state=tk.DISABLED)
 
         # Легенда
@@ -1361,7 +1494,8 @@ class MainWindow(tk.Tk):
         stops_count = len(self.canvas.network.stops) if self.canvas.network else 0
         routes_count = len(self.canvas.network.routes) if self.canvas.network else 0
         self.status.config(
-            text=f"Зупинок: {stops_count} | Маршрутів: {routes_count} | 💡 Клікніть на зупинку для перегляду маршрутів"
+            text=(f"Зупинок: {stops_count} | Маршрутів: {routes_count} | "
+                  "💡 Клікніть на зупинку для перегляду маршрутів")
         )
 
     def _on_stop_hover(self, stop: Stop | None) -> None:
@@ -1386,15 +1520,14 @@ class MainWindow(tk.Tk):
         return f"{total // 60:02d}:{total % 60:02d}"
 
     def _apply_time(self) -> None:
+        """Застосовує час з поля «Час відправлення» (HH:MM) до пошуку шляху й симуляції."""
         try:
-            hh, mm = map(int, self._time_var.get().strip().split(":"))
-            if hh < 0 or not (0 <= mm < 60):
-                raise ValueError
-            self.canvas.departure_time = float(hh * 60 + mm)
-            self.canvas.set_sim_time(self.canvas.departure_time)
-        except ValueError:
+            minutes = float(hhmm_to_minutes(self._time_var.get().strip()))
+        except ScheduleError:
             self.status.config(text="Помилка: введіть час у форматі HH:MM (наприклад, 08:00)")
             return
+        self.canvas.departure_time = minutes
+        self.canvas.set_sim_time(minutes)
 
         if self.canvas.origin_stop_id and self.canvas.destination_stop_id:
             self.canvas.find_route(self.canvas.origin_stop_id, self.canvas.destination_stop_id)
@@ -1402,9 +1535,7 @@ class MainWindow(tk.Tk):
     def _on_stop_select(self, stop: Stop | None) -> None:
         """Оновлює бічну інформаційну панель при виборі початкової зупинки."""
         if not stop:
-            self._set_info_text(
-                "💡 Клікніть на зупинку для перегляду маршрутів або оберіть пару зупинок (звідки -> куди) для пошуку шляху."
-            )
+            self._set_info_text(HINT_TEXT)
             self._show_default_status()
             return
 
@@ -1425,20 +1556,23 @@ class MainWindow(tk.Tk):
         else:
             for t_name, nums in lines_by_type.items():
                 sorted_nums = sorted(set(nums), key=lambda x: (len(x), x))
-                content.append(f"• {t_name}и:\n   {', '.join(sorted_nums)}\n")
+                group = TRANSPORT_PLURALS.get(t_name, t_name)
+                content.append(f"• {group}:\n   {', '.join(sorted_nums)}\n")
         content.append("\n👉 Клікніть другу зупинку, щоб побудувати маршрут.")
         self._set_info_text("".join(content))
         self.status.config(text=f"Звідки: {stop.name} — оберіть кінцеву зупинку")
 
     def _on_journey_change(self, journey: Journey | None, error: str | None) -> None:
         """Виводить деталі знайденої поїздки або помилку маршрутизації у бічну панель."""
-        if not self.canvas.network or not self.canvas.origin_stop_id or not self.canvas.destination_stop_id:
+        canvas = self.canvas
+        if not canvas.network or not canvas.origin_stop_id or not canvas.destination_stop_id:
             return
 
         orig = self.canvas.network.stops.get(self.canvas.origin_stop_id)
         dest = self.canvas.network.stops.get(self.canvas.destination_stop_id)
         orig_name = orig.name if orig else self.canvas.origin_stop_id
         dest_name = dest.name if dest else self.canvas.destination_stop_id
+        day = WEEKDAY_NAMES[self.canvas.weekday]
 
         if error or journey is None:
             msg = error or "Маршрут не знайдено"
@@ -1459,45 +1593,94 @@ class MainWindow(tk.Tk):
         # Обчислюємо час безпосередньо в транспорті
         ride_time = sum(
             arr - dep
-            for _, _, _, dep, arr in journey.legs
+            for trip_id, _, _, dep, arr in journey.legs if trip_id is not None
         )
+        walk_time = sum(arr - dep for trip_id, _, _, dep, arr in journey.legs if trip_id is None)
 
         # Обчислюємо час очікування з урахуванням пересадок
-        wait_time = dur - ride_time
+        wait_time = dur - ride_time - walk_time
 
         lines = [
             f"🟢 Звідки: {orig_name}\n",
             f"🟣 Куди:   {dest_name}\n\n",
-            f"Початок пошуку: {self._format_minutes(self.canvas.departure_time)}\n",
+            f"Початок пошуку: {self._format_minutes(self.canvas.departure_time)} ({day})\n",
             f"Відправлення: {self._format_minutes(first_dep)}\n",
             f"Прибуття: {self._format_minutes(journey.arrival)}\n\n",
             f"Очікування: {wait_time:.0f} хв\n",
             f"Час у транспорті: {ride_time:.0f} хв\n",
+            *([f"Час пішки: {walk_time:.0f} хв\n"] if walk_time else []),
             f"Загальний час: {dur:.0f} хв\n",
             f"Пересадок: {journey.transfers}\n\n",
             "Ділянки поїздки:\n",
         ]
         for idx, (trip_id, frm, to, dep, arr) in enumerate(journey.legs, 1):
-            trip = self.canvas.network.trips.get(trip_id)
+            trip = self.canvas.network.trips.get(trip_id) if trip_id is not None else None
             if trip:
                 r = trip.route
                 title = f"{r.transport.name()} №{r.short_name}"
             else:
-                title = trip_id
+                title = trip_id if trip_id is not None else "Пішки"
             frm_n = self.canvas.network.stops[frm].name if frm in self.canvas.network.stops else frm
             to_n = self.canvas.network.stops[to].name if to in self.canvas.network.stops else to
             lines.append(
                 f"{idx}. {title}\n"
-                f"   {frm_n} ({self._format_minutes(dep)}) -> {to_n} ({self._format_minutes(arr)})\n"
+                f"   {frm_n} ({self._format_minutes(dep)}) -> "
+                f"{to_n} ({self._format_minutes(arr)})\n"
             )
 
         self._set_info_text("".join(lines))
         self.status.config(
-            text=f"Маршрут: {orig_name} -> {dest_name} | Прибуття {self._format_minutes(journey.arrival)}, пересадок: {journey.transfers}"
+            text=(f"Маршрут: {orig_name} -> {dest_name} | "
+                  f"Прибуття {self._format_minutes(journey.arrival)}, "
+                  f"пересадок: {journey.transfers}")
         )
 
 
-def run_gui(network: Network | None = None) -> None:
-    """Запускає головне вікно графічного інтерфейсу."""
-    app = MainWindow(network=network)
-    app.mainloop()
+def create_window(network: Network | None = None, settings: Settings | None = None) -> MainWindow:
+    """
+    Створює головне вікно з параметрами пошуку з Settings (штраф, ходьба пішки).
+
+    :param network: мережа для відображення.
+    :param settings: налаштування; None — прочитати config.json.
+    """
+    settings = settings or Settings.load()
+    return MainWindow(network=network,
+                      max_walk_m=float(settings.max_walking_distance_m),
+                      walk_kmh=float(settings.walking_speed_kmh),
+                      transfer_penalty=float(settings.transfer_penalty_min))
+
+
+def run_gui(network: Network | None = None, settings: Settings | None = None) -> None:
+    """Запускає головне вікно графічного інтерфейсу й цикл обробки подій tkinter."""
+    create_window(network, settings).mainloop()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """
+    Точка входу ``python -m src.citymove.ui [--feed ШЛЯХ]`` (Composition Root).
+
+    Створює Settings, налаштовує журнал, завантажує фід і відкриває вікно.
+    Повертає 0 після закриття вікна або 1, якщо фід не вдалося завантажити.
+    """
+    from .dataio import load_network  # імпорт тут, щоб модуль ui не залежав від dataio
+
+    settings = Settings.load()
+    parser = argparse.ArgumentParser(prog="python -m src.citymove.ui",
+                                     description="Графічний інтерфейс CityMove")
+    parser.add_argument("--feed", default=str(settings.feed_path),
+                        help="папка або .zip з GTFS-фідом (за замовчуванням із config.json)")
+    args = parser.parse_args(argv)
+
+    setup_logging(settings.log_level)
+    try:
+        network = load_network(args.feed)
+    except (NetworkError, OSError, ValueError) as exc:
+        logger.error("Не вдалося завантажити фід %s: %s", args.feed, exc)
+        print(f"Помилка: {exc}", file=sys.stderr)
+        return 1
+    run_gui(network, settings)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

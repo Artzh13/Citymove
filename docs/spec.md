@@ -95,7 +95,7 @@
 
 ## 8. Ізохрони і фільтр за днем (core, Спринт 2, тиждень 7)
 
-- `active_trips(network, weekday=None)` — рейси, активні в день `weekday` (0 — понеділок) за `network.calendar`; `None` — усі рейси; день поза 0..6 — `ValueError`. Параметр `weekday` приймають `build_graph`, `build_travel_time_matrix`, `find_journey` і `TransportRouter`.
+- `active_trips(network, weekday=None)` — рейси, активні в день `weekday` (0 — понеділок) за `network.calendar`; `None` — усі рейси; день поза 0..6 — `ValueError`. Параметр `weekday` приймають `TransportGraph`, `build_graph`, `build_travel_time_matrix`, `find_journey` і `TransportRouter`.
 - `walking_matrix(stops, max_m, speed_kmh)` — час пішки (хв) за гаверсинусом, `inf` далі за `max_m`.
 - `distance_matrix(network, weekday=None, max_walk_m=0, walk_kmh=4.5)` → `(stop_to_idx, dist)` — статична матриця найкоротших часів (рейси дня + пішки, Дейкстра × N). Очікування транспорту не враховує.
 - `LIMITS = (15, 30, 45)`; `reachability(dist, minutes)` — булева маска; `coverage_from(dist, source_idx, limits)` і `coverage_all(dist, limits)` → `{ліміт: частка}` (сама зупинка теж рахується); `isochrone_stops(stop_to_idx, dist, stop_id, minutes)` → список `stop_id`. Від'ємний ліміт — `ValueError`, невідома зупинка — `StopNotFoundError`.
@@ -106,7 +106,21 @@
 - `export_network(network, fmt, path)` вибирає експортер із `EXPORTERS`. Для `csv` шлях вказує на папку GTFS, яку читає `load_network`. Час після опівночі записується з годинами від 24, наприклад `24:30:00`. Для `json` шлях вказує на файл UTF-8, а дані відновлює `network_from_dict`. Невідомий формат викликає `ValueError`.
 - Генератор і експортери доступні через `src.citymove.dataio` та свої модулі `dataio.synthetic` і `dataio.exporters`.
 
-## 10. Публічний API домену (тиждень 8)
+## 10. Бенчмарк ядра (Спринт 2, тиждень 8)
+
+- `run_benchmark(networks)` із `src.citymove.core.benchmark` приймає словник `{кількість зупинок: Network}`. Повертає по два рядки на розмір з полями `stops`, `algorithm`, `seconds` і `same`. Порожній словник або розмір, який відрізняється від кількості зупинок, викликає `ValueError`.
+- Обидва алгоритми отримують ту саму статичну матрицю мінімальних часів прямих перегонів. Замір починається після побудови матриці. Для синтетичних мереж Флойд–Воршелл працює з `float32`. Для дробових або великих ваг, які можуть втратити точність, використовується `float64`. Дейкстра запускається з кожної вершини. Для цілих ваг `same` означає точний збіг, а для дробових допускається відносна похибка до `1e-12`.
+- `python -m scripts.benchmark` запускає повні заміри для 100, 1 000 і 5 000 зупинок та записує `docs/benchmark.csv` і `docs/img/6_benchmark.png`.
+
+## 11. Спільний граф і пішохідні пересадки
+
+- `TransportGraph(network, max_walk_m=0, walk_kmh=4.5, weekday=None)` зберігає індекси зупинок і рейсів та списки `rides` і `walks`. Якщо індекс `Network.edges` неповний або застарілий, перегони відновлюються з розкладу рейсу. `build_graph` повертає той самий кортеж, що й раніше.
+- `TransportRouter.journey()` перевикористовує підготовлений граф. Зміни через API мережі та заміна об'єкта рейсу оновлюють граф при наступному запиті. Якщо редагуєш `stop_times` усередині наявного рейсу, виклич `refresh_graph()`.
+- `find_journey(..., max_walk_m=..., walk_kmh=...)` підтримує переходи пішки. Час відправлення має бути скінченним. У `Leg` пішохідна ділянка має `trip_id=None`. Порядок полів збережено для викликів, які розпаковують ділянки як кортежі. Штраф і лічильник пересадок залежать від посадок на рейси.
+- CLI вмикає переходи прапорцем `route --walk`. `run_gui` підключає межу ходьби і швидкість з `config.json`. Виклики `NetworkCanvas`, `MainWindow` і `find_journey` без пішохідних параметрів використовують транспортні ребра.
+- `FloydWarshall` і `RepeatedDijkstra` реалізують `AllPairsShortestPaths` і викликають ті самі функції обчислення матриць. `compare` вимірює стратегії на одній матриці.
+
+## 12. Публічний API домену (тиждень 8)
 
 - `domain/__init__.py` реекспортує сутності, транспорт, винятки, Network, Schedule, серіалізацію та функції часу через `__all__`. Реалізації розміщені в `entities.py`, `transport.py`, `errors.py`, `network.py`, `schedule.py`, `serialization.py`, `timeutil.py`.
 - `StopTime(stop_id, arrival, departure)` і `Edge(to_stop, departure, travel, trip_id)` — NamedTuple, сумісні зі звичайними кортежами. `Trip` приймає звичайні кортежі та перетворює їх на `StopTime`.
@@ -114,3 +128,11 @@
 - `gtfs_to_minutes("25:10:00") == 1510`, `hhmm_to_minutes("25:10") == 1510`, `minutes_to_hhmm(1510) == "25:10"`. Некоректний формат або діапазон компонентів викликає `ScheduleError`. Секунди GTFS відкидаються. CLI зберігає адаптер `parse_time` для argparse; `format_time` і `dataio.time_to_minutes` — аліаси.
 - JSON-контракт залишається v1 (`citymove-network`): зупинки, маршрути, рейси з `direction_id`, календар, timezone, transfer_time. Ребра та індекс маршрутів відновлюються через `add_trip`. `TransportFactory` повторно використовує транспортні одиниці; `Network.copy()` створює незалежну копію мережі.
 - Старий кеш без індексу маршрутів не використовується завантажувачем; мережа будується повторно з GTFS.
+
+## 13. Інтерфейс та інфраструктура (роль E, тиждень 8)
+
+- `infra.Settings` — незмінний (`frozen`) датаклас з полями `transfer_penalty_min`, `walking_speed_kmh`, `max_walking_distance_m`, `default_feed_path`, `log_level`, `center`. `Settings.load(path=config.json)` поводиться однаково для відсутнього файлу, битого JSON і не-словника: повертає значення за замовчуванням і пише попередження в лог. Невідомі ключі ігноруються, некоректне значення окремого ключа замінюється значенням за замовчуванням. Прямий виклик `Settings(...)` з некоректним значенням викликає `ValueError`. `load_config()` лишився для сумісності й повертає `Settings.load().as_dict()`.
+- `infra.setup_logging(level, log_file=citymove.log у корені, console_level=WARNING)` викликають лише точки входу (`cli.main(configure_logging=True)` при запуску з консолі, `ui.main()`). Імпорт модулів нічого не налаштовує й файлів не створює (на логері `citymove` стоїть `NullHandler`).
+- Декоратори: `@timed`, `@log_call` можна писати з параметром `expected=(…)` — такі винятки логуються як WARNING без traceback, решта як ERROR (у `@log_call` — із traceback). `@memoize` / `@memoize(maxsize=N)` — LRU-кеш (за замовчуванням 256 записів), нехешовані аргументи виконуються без кешу, винятки не кешуються; є `cache_clear()` і `cache_info()`.
+- CLI побудовано на патерні Command: `cli.COMMANDS = [RouteCommand, StatsCommand, DrawCommand, ExportCommand, GuiCommand]`, кожен клас має `name`, `help`, `add_arguments(parser, settings)`, `run(args) -> int`. `args.command` — рядок, `args.handler` — об'єкт команди. Коди завершення: 0 — успіх, 1 — помилка даних (`NetworkError`, `OSError`, `ValueError`), 2 — помилка аргументів.
+- GUI: `python -m src.citymove.ui [--feed ШЛЯХ]` або `python -m src.citymove.cli gui`. `ui.create_window(network, settings)` бере зі `Settings` штраф і параметри ходьби. `NetworkCanvas.set_weekday(0..6)` задає день для анімації та пошуку шляху (рейси фільтруються за `network.calendar`). Знайдені шляхи кешуються `@memoize` за ключем (звідки, куди, час, штраф, день); кеш скидається в `set_network()` або `clear_route_cache()`.

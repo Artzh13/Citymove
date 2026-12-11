@@ -209,3 +209,21 @@ python -m unittest tests.test_cli
     * Зміни внесено лише у файли ролі E (`src/citymove/ui.py`, `tests/test_ui.py`, `docs/HANDOVER-E.txt`). Логіку доменної моделі, завантаження GTFS, маршрутизації та аналітики не змінено.
 
 
+## Тиждень 8 - Чайківський Захар, 2026-12-11
+
+— Зроблено цього тижня:
+    * Запуск GUI однією командою: python -m src.citymove.ui [--feed ...] і
+      python -m src.citymove.cli gui.
+    * infra.py: Settings (замість CONFIG), setup_logging() лише в точках входу, рівень із
+      config.json, у консоль — лише WARNING+; @timed/@log_call з expected=(…);
+      @memoize з LRU-обмеженням.
+    * cli.py на патерні Command: route, stats, draw, export, gui.
+    * GUI: штраф і ходьба з Settings, вибір дня тижня (пошук і анімація за календарем),
+      кеш знайдених шляхів через @memoize, вибір найближчої зупинки при кліку.
+    * README (запуск, тести, ноутбук, config.json), spec.md розділ 13, requirements у UTF-8.
+    * Тести: test_ui.py 27 → 45, test_cli.py 23 → 48; без tkinter тести GUI пропускаються.
+— Не зроблено з переліку: service.py (Facade) і розбиття ui.py на пакет — за завданням
+  не обов'язкові.
+— Відомі проблеми: на дрібному масштабі квадратики транспорту накладаються; підсвічування
+  зупинки під курсором оновлюється лише під час наступного перемальовування карти.
+— Як запустити: python run_tests.py --e2e --notebook; python -m src.citymove.ui.
