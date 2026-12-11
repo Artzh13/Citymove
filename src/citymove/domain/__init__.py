@@ -14,7 +14,7 @@ __all__ = [
     "NetworkError", "StopNotFoundError", "RouteNotFoundError", "DisconnectedNetworkError",
     "ScheduleError", "DuplicateEntityError",
     "Stop", "TransportUnit", "Bus", "Tram", "Trolleybus", "Metro",
-    "Route", "Passenger", "Trip", "ServiceCalendar", "Network",
+    "Route", "Passenger", "Trip", "ServiceCalendar", "Network", "Schedule",
 ]
 
 # Ребро графа: (to_stop_id, departure_min, travel_min, trip_id)
@@ -408,26 +408,6 @@ class Trip:
                 f"service_id={self.service_id!r}, stops={len(self.stop_times)})")
 
 
-class ServiceCalendar:
-    """
-    Дні курсування рейсів: service_id -> множина днів тижня (0 — понеділок, 6 — неділя).
-    Невідомий service_id (мініфід, синтетика) вважається активним щодня.
-
-    Атрибути:
-        days (dict[str, set[int]]): Дні тижня, у які діє кожен service_id.
-    """
-
-    def __init__(self, days: dict[str, set[int]] | None = None) -> None:
-        self.days = days or {}
-
-    def is_active(self, service_id: str, weekday: int) -> bool:
-        """Перевіряє, чи курсують рейси з цим service_id у заданий день тижня."""
-        return weekday in self.days.get(service_id, range(7))
-
-    def __repr__(self) -> str:
-        return f"ServiceCalendar(services={len(self.days)})"
-
-
 # ───────────────────────────── Агрегат ─────────────────────────────
 
 class Network:
@@ -614,3 +594,7 @@ class Network:
         # прибираємо вхідні ребра та ребра видалених рейсів, щоб у графі не лишилось «висячих» trip_id
         for from_stop, edges in self.edges.items():
             self.edges[from_stop] = [e for e in edges if e[0] != stop_id and e[3] not in removed_trips]
+
+
+# Розклад використовує типи мережі й рейсу, визначені вище.
+from .schedule import Schedule, ServiceCalendar

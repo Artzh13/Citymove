@@ -9,6 +9,8 @@ from src.citymove.domain import (
     StopNotFoundError, 
     DisconnectedNetworkError,
     ScheduleError,
+    Schedule,
+    ServiceCalendar,
     Tram,
     DuplicateEntityError,
     NetworkError,
@@ -326,6 +328,91 @@ class TestNetworkIntegrity(unittest.TestCase):
         self.assertEqual(len(self.net), 3)
         self.assertIn("t1", self.net.trips)
         self.assertTrue(self.net.is_connected())
+
+
+class TestServiceCalendar(unittest.TestCase):
+    def test_schedule_types_can_be_imported_from_domain_or_schedule(self):
+        from src.citymove.domain import schedule
+
+        self.assertIs(schedule.Schedule, Schedule)
+        self.assertIs(schedule.ServiceCalendar, ServiceCalendar)
+
+    def test_known_services_and_weekend(self):
+        calendar = ServiceCalendar({"wd": {0, 1, 2, 3, 4}, "we": {5, 6}, "off": set()})
+        self.assertEqual(calendar.services_on(0), {"wd"})
+        self.assertEqual(calendar.services_on(6), {"we"})
+        self.assertFalse(calendar.is_active("off", 0))
+        self.assertFalse(calendar.is_weekend(4))
+        self.assertTrue(calendar.is_weekend(5))
+        self.assertTrue(calendar.is_weekend(6))
+
+    def test_network_has_its_own_empty_calendar(self):
+        network = Network()
+        self.assertEqual(network.calendar.services_on(0), set())
+        self.assertTrue(all(network.calendar.is_active("unknown", day) for day in range(7)))
+        self.assertIsNot(network.calendar, Network().calendar)
+
+
+class TestSchedule(unittest.TestCase):
+    def setUp(self):
+        network = Network()
+        for stop_id in ("a", "b", "c"):
+            network.add_node(Stop(stop_id, stop_id.upper(), 49.0, 24.0))
+        route = Route("r1", "1", Bus(), ["a", "b", "c"])
+        network.add_route(route)
+        network.calendar = ServiceCalendar({"wd": {0, 1, 2, 3, 4}, "we": {5, 6}, "sun": {6}})
+
+        self.late = Trip("late", route, 500, "wd", [("a", 500, 500), ("c", 515, 515)])
+        self.weekday = Trip("weekday", route, 482, "wd", [
+            ("a", 482, 482), ("b", 488, 490), ("c", 495, 497),
+        ])
+        self.weekend = Trip("weekend", route, 481, "we", [("a", 481, 481), ("c", 493, 493)])
+        self.night = Trip("night", route, 1435, "sun", [
+            ("a", 1435, 1435), ("b", 1469, 1470), ("c", 1480, 1480),
+        ])
+        self.early = Trip("early", route, 35, "unlisted", [("b", 35, 35), ("c", 45, 45)])
+        for trip in (self.late, self.weekday, self.weekend, self.night, self.early):
+            network.add_trip(trip)
+        self.schedule = Schedule(network, network.calendar)
+
+    def test_next_departure_differs_on_weekday_and_weekend(self):
+        self.assertEqual(self.schedule.next_departure("a", 480, 0), (482, self.weekday))
+        self.assertEqual(self.schedule.next_departure("a", 480, 6), (481, self.weekend))
+
+    def test_departures_are_sorted_with_inclusive_bounds(self):
+        self.assertEqual(self.schedule.departures("a", 482, 500, 0), [
+            (482, self.weekday), (500, self.late),
+        ])
+        self.assertEqual(self.schedule.departures("b", 488, 490, 0), [(490, self.weekday)])
+
+    def test_no_departure_after_last_trip_or_from_terminal(self):
+        self.assertIsNone(self.schedule.next_departure("a", 501, 0))
+        self.assertIsNone(self.schedule.next_departure("c", 480, 0))
+        self.assertEqual(self.schedule.departures("c", 0, 1440, 0), [])
+
+    def test_unknown_stop_and_invalid_weekday(self):
+        with self.assertRaises(StopNotFoundError):
+            self.schedule.next_departure("missing", 480, 0)
+        with self.assertRaises(StopNotFoundError):
+            self.schedule.departures("missing", 480, 500, 0)
+        with self.assertRaises(ValueError):
+            self.schedule.active_trips(480, 7)
+
+    def test_night_departures_use_previous_service_day(self):
+        self.assertEqual(self.schedule.next_departure("b", 30, 0), (30, self.night))
+        self.assertEqual(self.schedule.departures("b", 30, 35, 0), [
+            (30, self.night), (35, self.early),
+        ])
+        self.assertEqual(self.schedule.next_departure("b", 30, 1), (35, self.early))
+        self.assertEqual(self.schedule.next_departure("b", 1470, 6), (1470, self.night))
+
+    def test_active_trips_include_stops_and_night_service(self):
+        self.assertEqual(self.schedule.active_trips(481.5, 0), [])
+        self.assertEqual(self.schedule.active_trips(489, 0), [self.weekday])
+        self.assertEqual(self.schedule.active_trips(495, 0), [self.weekday])
+        self.assertEqual(self.schedule.active_trips(496, 0), [])
+        self.assertEqual(self.schedule.active_trips(35, 0), [self.night, self.early])
+        self.assertEqual(self.schedule.active_trips(35, 1), [self.early])
 
 
 if __name__ == '__main__':
