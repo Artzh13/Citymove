@@ -36,6 +36,12 @@ class Network:
         self.edges: dict[str, list[Edge]] = {}
         self.timezone: str = "UTC"
         self._routes_by_stop: dict[str, set[str]] = {}
+        self._routing_version = 0
+
+    @property
+    def routing_version(self) -> int:
+        """Версія зупинок і рейсів для оновлення збереженого графа."""
+        return getattr(self, "_routing_version", 0)
 
     # ── протокол контейнера ──
 
@@ -72,6 +78,7 @@ class Network:
             raise DuplicateEntityError("Зупинка", stop.stop_id)
         self.stops[stop.stop_id] = stop
         self.edges.setdefault(stop.stop_id, [])
+        self._routing_version = self.routing_version + 1
 
     def add_route(self, route: Route) -> None:
         """
@@ -107,6 +114,7 @@ class Network:
             insort(self.edges.setdefault(from_stop, []), edge, key=lambda e: e.departure)
         for stop_id, _, _ in trip.stop_times:
             self._routes_by_stop.setdefault(stop_id, set()).add(trip.route.route_id)
+        self._routing_version = self.routing_version + 1
 
     def routes_at(self, stop_id: str) -> list[Route]:
         """Повертає маршрути рейсів, що проходять через задану зупинку."""
@@ -210,6 +218,7 @@ class Network:
             self.edges[from_stop] = [e for e in edges if e[0] != stop_id and e[3] not in removed_trips]
 
         self._rebuild_route_index()
+        self._routing_version = self.routing_version + 1
 
     def copy(self) -> 'Network':
         """Повертає незалежну глибоку копію мережі (Prototype) для сценарного аналізу."""
