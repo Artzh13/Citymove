@@ -91,3 +91,6 @@
 Тести парсера та CLI: `python -m unittest tests.test_dataio tests.test_cli -v` (усі тести + e2e: `python run_tests.py --e2e`).
 Експорт через CLI: `python -m src.citymove.cli export --fmt json --out network.json --feed tests/fixtures/mini_gtfs`.
 
+## Підготовка Демо 2 після інтеграції спринту
+
+Кеш фіда за замовчуванням у data/cache/. Повторне завантаження враховує джерело, версію та час пересадки. Старий кеш із папки GTFS вилучено. Звичайний GTFS і ZIP, синтетика та експорт працюють через попередні команди.

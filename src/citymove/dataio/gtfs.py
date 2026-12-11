@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import Iterable
 
 from ..domain import Network, Route, ScheduleError, ServiceCalendar, Stop, TransportFactory, TransportUnit, Trip
-from .cache import DEFAULT_CACHE_FILENAME, is_cache_valid, load_network_cache, save_network_cache
+from .cache import (
+    DEFAULT_CACHE_FILENAME, is_cache_valid, load_network_cache, network_cache_path,
+    save_network_cache,
+)
 from .feed import GtfsFeed, open_feed
 from .readers import StopTimeRow, WEEKDAY_COLUMNS, iter_stop_times, parse_agency_timezone
 from .validation import validate_feed
@@ -211,25 +214,25 @@ def load_network(
     """
     Завантажує GTFS-фід, валідує його, визначає часову зону, календар і будує мережу.
     Фід відкривається один раз і для валідації, і для побудови мережі.
-    Кешування підтримується для фіда-папки (зокрема у вказану cache_dir або папку фіда).
+    Кеш фіда-папки зберігається у data/cache/ або явно заданій cache_dir.
 
     :param source: шлях до папки чи .zip з GTFS або вже відкритий GtfsFeed
     :param transfer_time: час на пересадку у хвилинах
     :param strict_validation: якщо True, валідатор викидає винятки при критичних помилках
     :param use_cache: якщо True, використовує версіонований кеш за його наявності та свіжості
     :param cache_filename: ім'я файлу кешу
-    :param cache_dir: окрема директорія для файлу кешу (напр. data/cache/); за замовчуванням папка фіда
+    :param cache_dir: окрема директорія для файлу кешу (за замовчуванням data/cache/)
     :return: готовий Network із полями timezone та calendar
     :raises ScheduleError: якщо фіда за шляхом немає або zip пошкоджено
     """
     folder = source.path if isinstance(source, GtfsFeed) else Path(source)
-    use_cache = use_cache and folder.is_dir()
-    cache_path = (Path(cache_dir) if cache_dir is not None else folder) / cache_filename
+    cache_path = (network_cache_path(folder, cache_filename, cache_dir)
+                  if use_cache and folder.is_dir() and not strict_validation else None)
 
-    if use_cache and is_cache_valid(folder, cache_path):
+    if cache_path is not None and is_cache_valid(folder, cache_path):
         try:
-            cached = load_network_cache(cache_path)
-            if getattr(cached, "calendar", None) is not None:
+            cached = load_network_cache(cache_path, source=folder)
+            if cached.transfer_time == transfer_time:
                 return cached
         except Exception:
             # Якщо кеш застарів або пошкоджений, відновлюємо мережу з CSV
@@ -253,9 +256,9 @@ def load_network(
         )
         network.calendar = load_calendar(feed)
 
-    if use_cache:
+    if cache_path is not None:
         try:
-            save_network_cache(network, cache_path)
+            save_network_cache(network, cache_path, source=folder)
         except Exception:
             pass
 

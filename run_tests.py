@@ -9,8 +9,8 @@
 Код завершення 0 означає «зелений стан» проєкту.
 """
 import argparse
+import importlib.util
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,10 +22,8 @@ NOTEBOOK = ROOT / "notebooks" / "report.ipynb"
 
 
 def nbconvert_available() -> bool:
-    """Чи є в системі `jupyter nbconvert`."""
-    jupyter = shutil.which("jupyter")
-    return jupyter is not None and subprocess.run([jupyter, "nbconvert", "--version"],
-                                                  capture_output=True).returncode == 0
+    """Чи встановлено nbconvert і ядро Python у поточному середовищі."""
+    return all(importlib.util.find_spec(name) is not None for name in ("nbconvert", "ipykernel"))
 
 
 def run_notebook(notebook: Path = NOTEBOOK) -> bool:
@@ -33,14 +31,22 @@ def run_notebook(notebook: Path = NOTEBOOK) -> bool:
     if not nbconvert_available():
         print(f"nbconvert не знайдено - пропускаю запуск {notebook.name}")
         return True
-    with tempfile.TemporaryDirectory() as tmp:
-        cmd = [shutil.which("jupyter"), "nbconvert", "--to", "notebook", "--execute", str(notebook),
-               "--output-dir", tmp]
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace")
-    if result.returncode != 0:
-        print(result.stderr[-2000:])  # хвіст трейсбеку клітинки, що впала
-    return result.returncode == 0
+    for _ in range(2):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp) / "runtime"
+            runtime_dir.mkdir()
+            env = {**os.environ, "JUPYTER_RUNTIME_DIR": str(runtime_dir),
+                   "JUPYTER_PREFER_ENV_PATH": "1"}
+            cmd = [sys.executable, "-m", "nbconvert", "--to", "notebook", "--execute",
+                   str(notebook), "--ExecutePreprocessor.timeout=180", "--output-dir", tmp]
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", env=env)
+        if result.returncode == 0:
+            return True
+        if "Kernel didn't respond" not in result.stderr:
+            break
+    print(result.stderr[-4000:])
+    return False
 
 
 def main() -> int:
@@ -63,13 +69,15 @@ def main() -> int:
     ok = result.wasSuccessful()
 
     if args.e2e:
-        e2e = subprocess.run([sys.executable, str(ROOT / "scripts" / "e2e_demo.py")])
+        e2e = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "e2e_demo.py")])
         ok = e2e.returncode == 0 and ok
 
-    if args.notebook:
+    if args.notebook and nbconvert_available():
         nb_ok = run_notebook()
         print(f"Ноутбук {NOTEBOOK.name}: {'OK' if nb_ok else 'ПОМИЛКА'}")
         ok = nb_ok and ok
+    elif args.notebook:
+        print(f"Ноутбук {NOTEBOOK.name}: пропущено (потрібен requirements-dev.txt)")
 
     print("\nЗЕЛЕНИЙ СТАН" if ok else "\nЄ ПОМИЛКИ")
     return 0 if ok else 1

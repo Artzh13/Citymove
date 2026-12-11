@@ -152,7 +152,7 @@ class TestCliEndToEnd(unittest.TestCase):
         self.assertIn("Пересадок:       1", out)
 
     def test_route_walk_flag_prints_walking_leg(self) -> None:
-        with patch.object(cli, "load_network", return_value=make_walking_transfer_network()):
+        with patch("src.citymove.service.load_network", return_value=make_walking_transfer_network()):
             code, output, errors = run_cli("route", "--from", "A", "--to", "D", "--time", "08:00",
                                            "--walk")
         self.assertEqual(code, 0, errors)
@@ -160,7 +160,7 @@ class TestCliEndToEnd(unittest.TestCase):
 
     def test_route_without_walk_flag_does_not_walk(self) -> None:
         """Без --walk пішохідних переходів немає, тож рейси t1 і t2 не зшиваються."""
-        with patch.object(cli, "load_network", return_value=make_walking_transfer_network()):
+        with patch("src.citymove.service.load_network", return_value=make_walking_transfer_network()):
             code, _, err = run_cli("route", "--from", "A", "--to", "D", "--time", "08:00")
         self.assertEqual(code, 1)
         self.assertIn("Помилка", err)
@@ -232,8 +232,8 @@ class TestCliEndToEnd(unittest.TestCase):
         with patch("src.citymove.ui.run_gui") as run_gui:
             code, _, _ = run_cli("gui", "--feed", MINI_FEED)
         self.assertEqual(code, 0)
-        network, settings = run_gui.call_args.args
-        self.assertEqual(len(network.stops), 4)
+        service, settings = run_gui.call_args.args
+        self.assertEqual(len(service.network.stops), 4)
         self.assertIsInstance(settings, Settings)
         self.assertIsInstance(create_parser().parse_args(["gui"]).handler, GuiCommand)
 
@@ -254,7 +254,7 @@ class TestCliEndToEnd(unittest.TestCase):
 
     def test_module_runs_as_script(self) -> None:
         """``python -m src.citymove.cli`` працює як окремий процес і повертає код 0."""
-        result = subprocess.run([sys.executable, "-m", "src.citymove.cli", "stats",
+        result = subprocess.run([sys.executable, "-X", "utf8", "-m", "src.citymove.cli", "stats",
                                  "--feed", MINI_FEED],
                                 cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)

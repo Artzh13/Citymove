@@ -14,14 +14,16 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")  # без вікон
 import matplotlib.pyplot as plt
-import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src.citymove.analytics import (CHARTS, NetworkFrames, busiest_stops, plot_scenario_hourly_comparison,
-                                    route_headways)
+from src.citymove.analytics import (
+    CHARTS, AccessibilityReport, NetworkFrames, busiest_stops, nearest_stop,
+    plot_scenario_hourly_comparison, route_headways,
+)
 from src.citymove.dataio import load_network
+from src.citymove.infra import Settings
 
 
 def main() -> int:
@@ -35,21 +37,22 @@ def main() -> int:
     network = load_network(feed)
     frames = NetworkFrames(network)
 
-    # будні й вихідні — як у report.ipynb
-    calendar = pd.read_csv(feed / "calendar.txt", dtype={"service_id": str})
-    weekday = set(calendar.loc[calendar["monday"] == 1, "service_id"])
-    weekend = set(calendar.loc[(calendar["saturday"] == 1) | (calendar["sunday"] == 1), "service_id"])
-    top_route = frames.trips["route_id"].value_counts().idxmax()
-    center = max(network.edges, key=lambda sid: len(network.edges[sid]))
+    weekday = network.calendar.services_on(0)
+    weekend = network.calendar.services_on(6)
+    top_route = frames.trips.loc[frames.trips["service_id"].isin(weekday), "route_id"].value_counts().idxmax()
+    settings = Settings.load()
+    center = nearest_stop(network, settings.center)
+    accessibility = AccessibilityReport(network, center, walk_kmh=settings.walking_speed_kmh)
 
     charts = {
         "1_headways": CHARTS["headways"](route_headways(list(network.trips.values()), service_ids=weekday)),
         "2_busiest": CHARTS["busiest"](busiest_stops(network, top=10)),
-        "3_timespace": CHARTS["timespace"](frames, top_route, service_ids=weekday, max_trips=20),
-        "4_heatmap": CHARTS["heatmap"](frames, center, max_walk_m=400),
+        "3_timespace": CHARTS["timespace"](frames, top_route, weekday=0, direction=0, max_trips=20),
+        "4_heatmap": CHARTS["heatmap"](frames, center, travel_minutes=accessibility.minutes),
     }
     figures = {name: chart.build() for name, chart in charts.items()}
     figures["5_weekday_vs_weekend"] = plot_scenario_hourly_comparison(frames, weekday, weekend)
+    figures["7_isochrones"] = accessibility.plot_isochrones()
 
     for name, fig in figures.items():
         path = out / f"{name}.png"

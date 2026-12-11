@@ -4,7 +4,7 @@ from unittest.mock import patch
 import matplotlib
 matplotlib.use("Agg")  # без вікон, щоб тести працювали в консолі
 
-from src.citymove.domain import Stop, StopNotFoundError, Trip, Route, Bus, Metro, Network
+from src.citymove.domain import Stop, StopNotFoundError, Trip, Route, Bus, Metro, Network, Schedule
 from src.citymove.analytics import (
     stop_info_table,
     print_stop_info,
@@ -44,6 +44,10 @@ from src.citymove.analytics import (
     CHARTS,
     HeadwayHistogramChart,
     BusiestStopsChart,
+    AccessibilityReport,
+    DayScenario,
+    ExtraRouteScenario,
+    compare_scenarios,
 )
 from matplotlib.figure import Figure
 from run_tests import NOTEBOOK, nbconvert_available, run_notebook
@@ -494,6 +498,32 @@ class TestSprint2ChartsWeek6(unittest.TestCase):
         with self.assertRaises(StopNotFoundError):
             plot_travel_time_heatmap(self.frames, "nonexistent_stop")
 
+class TestScenarioStrategies(unittest.TestCase):
+    def test_departure_board_filters_by_calendar_and_time(self):
+        network = make_walking_transfer_network()
+        network.calendar.days["daily"] = {0}
+        schedule = Schedule(network, network.calendar)
+        self.assertIn("08:00:00", departure_board_table("A", schedule, start=475, end=485))
+        self.assertNotIn("08:00:00", departure_board_table("A", schedule, weekday=6))
+
+    def test_day_and_extra_route_comparison_preserve_original_network(self):
+        network = make_walking_transfer_network()
+        network.calendar.days.update({"daily": {0}})
+        route = Route("extra", "2", Bus(), ["A", "D"])
+        trip = Trip("extra-1", route, 480, "sunday", [("A", 480, 480), ("D", 490, 490)])
+        self.assertEqual(compare_scenarios(
+            network, [DayScenario("Неділя", 6), ExtraRouteScenario("Після", route, [trip])],
+            {"Рейсів": lambda variant: len(variant.trips)},
+        ).loc["Рейсів"].to_dict(), {"Неділя": 0, "Після": 3})
+        self.assertNotIn("extra", network.routes)
+
+    def test_accessibility_summary_and_isochrones_use_the_same_distances(self):
+        report = AccessibilityReport(make_walking_transfer_network(), "A", max_walk_m=200)
+        self.assertEqual(report.coverage_table().loc[15, "Від центру, %"], 75)
+        self.assertEqual(report.coverage_table().loc[30, "Від центру, %"], 100)
+        self.assertTrue(report.plot_isochrones().axes[0].get_legend())
+
+
 class TestScenarioComparison(unittest.TestCase):
     """Тести порівняння буденного та вихідного сценаріїв (Спринт 2, звіт)."""
 
@@ -576,7 +606,8 @@ class TestChartsRegistryWeek8(unittest.TestCase):
 
     def test_run_notebook_skips_without_nbconvert(self) -> None:
         """Межовий випадок: без nbconvert запуск ноутбука пропускається з повідомленням, а не падає."""
-        with patch("run_tests.shutil.which", return_value=None), patch("sys.stdout", new_callable=io.StringIO) as out:
+        with patch("run_tests.nbconvert_available", return_value=False), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
             self.assertTrue(run_notebook())
         self.assertIn("пропускаю", out.getvalue())
 

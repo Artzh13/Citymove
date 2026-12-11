@@ -16,6 +16,8 @@ from src.citymove.infra import Settings
 from src.citymove.ui import (JOURNEY_COLOR, MainWindow, NetworkCanvas, Paused, Playing,
                              SimulationClock, compute_trip_position, positions_at)
 from tests.factories import make_walking_transfer_network
+from src.citymove.ui.state import AppState
+from src.citymove.ui.viewport import Viewport
 
 MINI_FEED = str(Path(__file__).parent / "fixtures" / "mini_gtfs")
 
@@ -179,6 +181,27 @@ class TestNetworkCanvas(TkTestCase):
         self.assertEqual(canvas._find_stop_at(xb + 0.2, yb).stop_id, "b")
         self.assertEqual(canvas._find_stop_at(xa - 0.2, ya).stop_id, "a")
         self.assertIsNone(canvas._find_stop_at(xa + 100, ya + 100))
+
+
+class TestMapModel(unittest.TestCase):
+    def test_zoom_keeps_the_geographic_point_under_the_cursor(self) -> None:
+        viewport = Viewport(700, 500)
+        viewport.set_bounds(build_simple_network())
+        viewport.fit(700, 500)
+        x, y = viewport.to_screen(30.5, 50.45)
+        viewport.zoom_at(1.7, x, y)
+        self.assertAlmostEqual(viewport.to_geo(x, y)[0], 30.5)
+        self.assertAlmostEqual(viewport.to_geo(x, y)[1], 50.45)
+
+    def test_selection_events_follow_start_destination_and_new_start(self) -> None:
+        state = AppState()
+        observed = []
+        state.subscribe("selection", lambda stop_id: observed.append(
+            (stop_id, state.origin, state.destination)
+        ))
+        for stop_id in ("A", "B", "C"):
+            state.select(stop_id)
+        self.assertEqual(observed, [("A", "A", None), ("B", "A", "B"), ("C", "C", None)])
 
 
 class TestRouteSelection(TkTestCase):
@@ -544,17 +567,19 @@ class TestUiEntryPoint(unittest.TestCase):
     """Точка входу ``python -m src.citymove.ui`` без відкриття вікна."""
 
     def test_main_loads_feed_and_runs_gui(self) -> None:
-        with patch.object(ui, "run_gui") as run_gui, patch.object(ui, "setup_logging") as setup:
+        with patch("src.citymove.ui.app.run_gui") as run_gui, \
+                patch("src.citymove.ui.app.setup_logging") as setup:
             code = ui.main(["--feed", MINI_FEED])
         self.assertEqual(code, 0)
-        network, settings = run_gui.call_args.args
-        self.assertEqual(len(network.stops), 4)
+        service, settings = run_gui.call_args.args
+        self.assertEqual(len(service.network.stops), 4)
         self.assertIsInstance(settings, Settings)
         setup.assert_called_once_with(settings.log_level)
 
     def test_main_with_missing_feed_returns_error(self) -> None:
         """Межовий випадок: неіснуючий фід — код 1 і повідомлення, вікно не відкривається."""
-        with patch.object(ui, "run_gui") as run_gui, patch.object(ui, "setup_logging"), \
+        with patch("src.citymove.ui.app.run_gui") as run_gui, \
+                patch("src.citymove.ui.app.setup_logging"), \
                 patch("sys.stderr") as stderr:
             code = ui.main(["--feed", "немає_такого_фіда"])
         self.assertEqual(code, 1)

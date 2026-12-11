@@ -1,33 +1,15 @@
-"""
-Консольний інтерфейс CityMove (argparse) на патерні Command.
-
-Кожна підкоманда — окремий клас ``Command`` зі списку ``COMMANDS``; щоб додати нову,
-досить дописати клас і внести його в список, ``create_parser`` змінювати не треба.
-
-Запуск із кореня репозиторію:
-    python -m src.citymove.cli route --from "Вокзал" --to "Парк" --time 07:55 [--walk]
-    python -m src.citymove.cli stats [--feed data/gtfs_static]
-    python -m src.citymove.cli draw --out map.png
-    python -m src.citymove.cli export --fmt json --out network.json
-    python -m src.citymove.cli gui
-"""
-
+"""Підкоманди консольного інтерфейсу."""
 import argparse
 import sys
+from dataclasses import replace
 
-from .core import TransportRouter, find_journey
-from .dataio import EXPORTERS, export_network, load_network, validate_feed
-from .domain import (Network, NetworkError, ScheduleError, StopNotFoundError, hhmm_to_minutes,
-                     minutes_to_hhmm)
-from .infra import Settings, log_call, logger, setup_logging, timed
+from ..core import Journey
+from ..dataio import EXPORTERS
+from ..domain import Network, NetworkError, ScheduleError, hhmm_to_minutes, minutes_to_hhmm
+from ..infra import Settings, log_call, logger, timed
+from ..service import CityMoveService
 
-# Налаштування читаються один раз; argparse бере з них значення за замовчуванням.
-SETTINGS = Settings.load()
-CONFIG = SETTINGS.as_dict()  # зворотна сумісність зі Спринтом 1
-DEFAULT_FEED = SETTINGS.default_feed_path
-DEFAULT_PENALTY = float(SETTINGS.transfer_penalty_min)
 
-# Помилки користувача/даних: логуються як WARNING без traceback і дають код виходу 1.
 EXPECTED_ERRORS: tuple[type[BaseException], ...] = (NetworkError, OSError, ValueError)
 
 
@@ -43,40 +25,28 @@ format_time = minutes_to_hhmm
 
 
 def resolve_stop(network: Network, query: str) -> str:
-    """
-    Шукає зупинку за stop_id або назвою (без урахування регістру) і повертає stop_id.
-
-    :raises StopNotFoundError: якщо зупинку не знайдено.
-    """
-    if query in network.stops:
-        return query
-    matches = [s.stop_id for s in network.stops.values() if s.name.lower() == query.lower()]
-    if not matches:
-        raise StopNotFoundError(query)
-    if len(matches) > 1:
-        logger.warning("Назві '%s' відповідає %d зупинок, обрано %s: %s",
-                       query, len(matches), matches[0], matches)
-    return matches[0]
+    """Сумісний виклик пошуку зупинки за ID або назвою."""
+    return CityMoveService(network, Settings()).find_stop(query)
 
 
-# ─────────────────────────── обробники команд ───────────────────────────
+def _settings(args: argparse.Namespace) -> Settings:
+    return getattr(args, "settings", None) or Settings.load()
+
 
 @timed(expected=EXPECTED_ERRORS)
 @log_call(expected=EXPECTED_ERRORS)
 def handle_route(args: argparse.Namespace) -> int:
     """Обробник ``route``: шукає найшвидший шлях і друкує його по ділянках."""
-    network = load_network(args.feed)
-    start = resolve_stop(network, args.from_stop)
-    end = resolve_stop(network, args.to_stop)
+    settings = _settings(args)
+    if not getattr(args, "walk", False):
+        settings = replace(settings, max_walking_distance_m=0)
+    service = CityMoveService.from_feed(args.feed, settings)
+    start = service.find_stop(args.from_stop)
+    end = service.find_stop(args.to_stop)
     logger.info("Пошук шляху: %s -> %s о %s", start, end, format_time(args.time))
 
-    settings = getattr(args, "settings", SETTINGS)
-    walk = {}
-    if getattr(args, "walk", False):
-        walk = {"max_walk_m": float(settings.max_walking_distance_m),
-                "walk_kmh": float(settings.walking_speed_kmh)}
-    journey = find_journey(network, start, end, args.time, args.penalty, **walk)
-    print_route_info(network, journey, args.time)
+    journey = service.journey(start, end, args.time, args.penalty)
+    print_route_info(service.network, journey, args.time)
     return 0
 
 
@@ -84,7 +54,7 @@ def handle_route(args: argparse.Namespace) -> int:
 @log_call(expected=EXPECTED_ERRORS)
 def handle_stats(args: argparse.Namespace) -> int:
     """Обробник ``stats``: перевіряє фід і друкує статистику та метрики мережі."""
-    report = validate_feed(args.feed)
+    report = CityMoveService.validate(args.feed)
     for warning in report.warnings:
         print(f"Попередження: {warning}")
     if not report.is_valid:
@@ -92,9 +62,8 @@ def handle_stats(args: argparse.Namespace) -> int:
             print(f"Помилка у фіді: {error}", file=sys.stderr)
         return 1
 
-    network = load_network(args.feed)
-    metrics = TransportRouter(network).network_metrics()
-    print_feed_stats(network, metrics, args.top)
+    service = CityMoveService.from_feed(args.feed, _settings(args))
+    print_feed_stats(service.network, service.network_metrics(), args.top)
     return 0
 
 
@@ -121,7 +90,7 @@ def handle_draw(args: argparse.Namespace) -> int:
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
 
-    network = load_network(args.feed)
+    network = CityMoveService.from_feed(args.feed, _settings(args)).network
     colors = {"Автобус": "#2563eb", "Трамвай": "#ea580c",
               "Тролейбус": "#059669", "Метро": "#e11d48"}
     fig, ax = plt.subplots(figsize=(10, 10))
@@ -149,8 +118,7 @@ def handle_draw(args: argparse.Namespace) -> int:
 @log_call(expected=EXPECTED_ERRORS)
 def handle_export(args: argparse.Namespace) -> int:
     """Обробник ``export``: зберігає мережу у JSON (файл) або CSV (папка GTFS)."""
-    network = load_network(args.feed)
-    export_network(network, args.fmt, args.out)
+    CityMoveService.from_feed(args.feed, _settings(args)).export(args.fmt, args.out)
     print(f"Мережу експортовано у формат '{args.fmt}': {args.out}")
     return 0
 
@@ -159,18 +127,19 @@ def handle_export(args: argparse.Namespace) -> int:
 def handle_gui(args: argparse.Namespace) -> int:
     """Обробник ``gui``: завантажує фід і відкриває вікно tkinter."""
     try:
-        from .ui import run_gui  # tkinter потрібен лише для цієї команди
+        from ..ui import run_gui  # tkinter потрібен лише для цієї команди
     except ImportError as exc:
         print(f"Помилка: для GUI потрібен tkinter ({exc}). "
               "Linux: sudo apt install python3-tk", file=sys.stderr)
         return 1
 
-    network = load_network(args.feed)
-    run_gui(network, getattr(args, "settings", SETTINGS))
+    settings = _settings(args)
+    service = CityMoveService.from_feed(args.feed, settings)
+    run_gui(service, settings)
     return 0
 
 
-def print_route_info(network: Network, journey, time_0: float) -> None:
+def print_route_info(network: Network, journey: Journey, time_0: float) -> None:
     """Виводить знайдений маршрут по ділянках, час у дорозі та кількість пересадок."""
     print("\n--- ЗНАЙДЕНИЙ МАРШРУТ ---")
     for step, (trip_id, frm, to, dep, arr) in enumerate(journey.legs, start=1):
@@ -203,8 +172,6 @@ def print_feed_stats(network: Network, metrics: dict, top: int = 5) -> None:
         print(f"  {network.stops[stop_id].name:<35} {value:.4f}")
     print("=========================\n")
 
-
-# ─────────────────────────── патерн Command ───────────────────────────
 
 class Command:
     """
@@ -316,46 +283,6 @@ def _positive_int(value: str) -> int:
 COMMANDS: list[Command] = [
     RouteCommand(), StatsCommand(), DrawCommand(), ExportCommand(), GuiCommand(),
 ]
+
+
 HANDLERS = {cmd.name: cmd.run for cmd in COMMANDS}  # зворотна сумісність зі Спринтом 1
-
-
-def create_parser(settings: Settings | None = None) -> argparse.ArgumentParser:
-    """Створює парсер: по одній підкоманді на кожну команду з ``COMMANDS``."""
-    settings = settings or SETTINGS
-    parser = argparse.ArgumentParser(prog="citymove",
-                                     description="СИМУЛЯТОР МІСЬКОЇ ТРАНСПОРТНОЇ МЕРЕЖІ")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    for cmd in COMMANDS:
-        sub = subparsers.add_parser(cmd.name, help=cmd.help)
-        cmd.add_arguments(sub, settings)
-        sub.add_argument("--feed", default=settings.default_feed_path,
-                         help="папка або .zip з GTFS-фідом "
-                              f"(за замовчуванням {settings.default_feed_path})")
-        sub.set_defaults(handler=cmd, settings=settings)
-    return parser
-
-
-def main(argv: list[str] | None = None, *, settings: Settings | None = None,
-         configure_logging: bool = False) -> int:
-    """
-    Точка входу CLI; повертає код завершення.
-
-    0 — успіх, 1 — помилка в даних (невідома зупинка, немає шляху, битий фід),
-    2 — неправильні аргументи (argparse завершує програму через SystemExit).
-
-    :param configure_logging: True лише під час запуску з командного рядка — тоді
-                              налаштовується журнал ``citymove.log``.
-    """
-    settings = settings or SETTINGS
-    if configure_logging:
-        setup_logging(settings.log_level)
-    args = create_parser(settings).parse_args(argv)
-    try:
-        return args.handler.run(args)
-    except EXPECTED_ERRORS as exc:
-        print(f"Помилка: {exc}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main(configure_logging=True))

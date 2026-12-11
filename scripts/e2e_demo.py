@@ -22,7 +22,7 @@ def run_step(title: str, cli_args: list[str], expected_code: int) -> bool:
     print(f"\n>>> {title}")
     print(f"$ citymove {' '.join(cli_args)}", flush=True)
     # stderr перехоплюємо: там лог із infra.py, у сценарії показуємо лише повідомлення про помилку
-    result = subprocess.run([sys.executable, "-m", "src.citymove.cli", *cli_args], cwd=ROOT,
+    result = subprocess.run([sys.executable, "-X", "utf8", "-m", "src.citymove.cli", *cli_args], cwd=ROOT,
                             stderr=subprocess.PIPE, text=True, encoding="utf-8")
     ok = result.returncode == expected_code
     for line in result.stderr.splitlines():

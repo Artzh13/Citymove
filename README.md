@@ -12,25 +12,27 @@
 
 ## Інструкція із запуску
 
-Для локального розгортання проєкту та уникнення конфліктів версій необхідно використовувати віртуальне середовище.
+Потрібен Python 3.11 або новіший. Створіть віртуальне середовище з кореня проєкту.
 
-1. Створення віртуального середовища (виконується в корені проєкту):
-`python -m venv venv`
+### Windows PowerShell
 
-2. Активація віртуального середовища:
-- Для Windows (у cmd):
-`venv\Scripts\activate`
+```powershell
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
+.\venv\Scripts\python.exe -m src.citymove.ui
+```
 
-(Якщо використовується PowerShell, спочатку виконайте: `Set-ExecutionPolicy Unrestricted -Scope CurrentUser`)
+### macOS і Linux
 
-- Для macOS / Linux:
-`source venv/bin/activate`
+```bash
+python3 -m venv venv
+source venv/bin/activate
+python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m src.citymove.ui
+```
 
-3. Встановлення залежностей:
-Переконайтеся, що в терміналі з'явився префікс `(venv)`, і виконайте:
-`pip install -r requirements.txt`
-
-Для запуску ноутбука додатково: `pip install -r requirements-dev.txt`.
+Файл `requirements-dev.txt` потрібен для Jupyter. На Windows у командах нижче використовуйте
+`.\venv\Scripts\python.exe` замість `python`, якщо середовище не активоване.
 
 На Linux модуль tkinter встановлюється окремо: `sudo apt install python3-tk` (на Windows і macOS він входить до складу Python з python.org).
 
@@ -42,7 +44,7 @@
 |---|---|
 | Графічний інтерфейс (карта, маршрут кліком, анімація) | `python -m src.citymove.ui` |
 | GUI з іншим фідом (папка або zip) | `python -m src.citymove.ui --feed data/gtfs_kyiv.zip` або `python -m src.citymove.cli gui --feed data/gtfs_kyiv.zip` |
-| Найшвидший маршрут | `python -m src.citymove.cli route --from "ст. Старовокзальна" --to 3_11644 --time 08:00 --walk` |
+| Найшвидший маршрут | `python -m src.citymove.cli route --from 1_4403 --to 3_11644 --time 08:00 --walk` |
 | Статистика фіда | `python -m src.citymove.cli stats --top 10` |
 | Карта мережі у PNG | `python -m src.citymove.cli draw --out map.png` |
 | Експорт мережі | `python -m src.citymove.cli export --fmt json --out network.json` (`--fmt csv` — папка GTFS) |
@@ -65,7 +67,10 @@
 
 ## Ноутбук
 
-`notebooks/report.ipynb` — аналітичний звіт (сценарії «будні / вихідні», зведення «маршрут × година» і «день тижня × година», 4 типи графіків, зони досяжності 15/30/45 хв, порівняння Флойда–Воршелла й Дейкстри). Запуск: `jupyter notebook notebooks/report.ipynb` → Run All.
+`notebooks/report.ipynb` містить порівняння понеділка й неділі, сценарій «до/після»,
+чотири типи графіків, ізохрони 15/30/45 хв і збережені заміри алгоритмів.
+Відкрийте звіт командою `python -m notebook notebooks/report.ipynb` і виконайте Run All.
+Графіки для слайдів можна оновити командою `python -m scripts.export_charts`.
 
 ## Конфігурація (`config.json`)
 

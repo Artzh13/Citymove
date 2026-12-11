@@ -230,7 +230,7 @@ class TestDataio(unittest.TestCase):
             cache_file = os.path.join(folder, DEFAULT_CACHE_FILENAME)
             self.assertFalse(os.path.exists(cache_file))
 
-            net = load_network(folder, use_cache=True)
+            net = load_network(folder, use_cache=True, cache_dir=folder)
             self.assertTrue(os.path.exists(cache_file))
             self.assertEqual(len(net.stops), 2)
             self.assertEqual(len(net.trips), 1)
@@ -239,12 +239,12 @@ class TestDataio(unittest.TestCase):
         """2. Перевірка коректного завантаження даних із кешу без вихідних CSV."""
         with tempfile.TemporaryDirectory() as folder:
             write_feed(folder, FEED)
-            net_original = load_network(folder, use_cache=True)
+            net_original = load_network(folder, use_cache=True, cache_dir=folder)
 
             for name in FEED:
                 os.remove(os.path.join(folder, name))
 
-            net_cached = load_network(folder, use_cache=True)
+            net_cached = load_network(folder, use_cache=True, cache_dir=folder)
             self.assertEqual(set(net_cached.stops.keys()), set(net_original.stops.keys()))
             self.assertEqual(set(net_cached.routes.keys()), set(net_original.routes.keys()))
             self.assertEqual(set(net_cached.trips.keys()), set(net_original.trips.keys()))
@@ -255,7 +255,7 @@ class TestDataio(unittest.TestCase):
         """3. Інвалідація кешу: при оновленні текстових файлів кеш автоматично оновлюється."""
         with tempfile.TemporaryDirectory() as folder:
             write_feed(folder, FEED)
-            net1 = load_network(folder, use_cache=True)
+            net1 = load_network(folder, use_cache=True, cache_dir=folder)
             self.assertEqual(len(net1.stops), 2)
 
             cache_file = os.path.join(folder, DEFAULT_CACHE_FILENAME)
@@ -269,7 +269,7 @@ class TestDataio(unittest.TestCase):
             os.utime(stops_file, (new_time, new_time))
             self.assertFalse(is_cache_valid(folder, cache_file))
 
-            net2 = load_network(folder, use_cache=True)
+            net2 = load_network(folder, use_cache=True, cache_dir=folder)
             self.assertEqual(len(net2.stops), 3)
             self.assertIn("C", net2.stops)
 
@@ -285,7 +285,7 @@ class TestDataio(unittest.TestCase):
             now = os.path.getmtime(os.path.join(folder, "stops.txt")) + 10
             os.utime(cache_file, (now, now))
 
-            net = load_network(folder, use_cache=True)
+            net = load_network(folder, use_cache=True, cache_dir=folder)
             self.assertEqual(len(net.stops), 2)
             self.assertIn("A", net.stops)
 
@@ -583,6 +583,28 @@ class TestNetworkExport(unittest.TestCase):
 
 
 class TestVersionedCache(unittest.TestCase):
+    def test_default_cache_is_outside_feed_and_respects_transfer_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            feed = write_feed(Path(tmp) / "feed", FEED)
+            cache_dir = Path(tmp) / "cache"
+            with patch("src.citymove.dataio.cache.DEFAULT_CACHE_DIR", cache_dir):
+                first = load_network(feed, use_cache=True, transfer_time=5)
+                second = load_network(feed, use_cache=True, transfer_time=9)
+            self.assertEqual((first.transfer_time, second.transfer_time), (5, 9))
+            self.assertFalse((feed / DEFAULT_CACHE_FILENAME).exists())
+            self.assertEqual(len(list(cache_dir.glob(f"*/{DEFAULT_CACHE_FILENAME}"))), 1)
+
+    def test_shared_explicit_cache_directory_does_not_mix_feeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = write_feed(root / "first", FEED)
+            second_feed = {**FEED, "stops.txt": FEED["stops.txt"].replace("A,Зупинка А", "A,Інша")}
+            second = write_feed(root / "second", second_feed)
+            cached_first = load_network(first, use_cache=True, cache_dir=root / "cache")
+            cached_second = load_network(second, use_cache=True, cache_dir=root / "cache")
+            self.assertEqual(cached_first.stops["A"].name, "Зупинка А")
+            self.assertEqual(cached_second.stops["A"].name, "Інша")
+
     def test_old_version_cache_is_ignored_and_rebuilt(self):
         """Кеш старої версії (або без версії) ігнорується й перезаписується актуальним."""
         with tempfile.TemporaryDirectory() as folder:
@@ -599,7 +621,7 @@ class TestVersionedCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_network_cache(cache_file)
 
-            rebuilt = load_network(folder, use_cache=True)
+            rebuilt = load_network(folder, use_cache=True, cache_dir=folder)
             self.assertEqual(set(rebuilt.stops), set(net_fresh.stops))
             self.assertIsNotNone(load_network_cache(cache_file))
 
@@ -607,8 +629,8 @@ class TestVersionedCache(unittest.TestCase):
         """Кешована мережа повністю збігається з мережею, завантаженою з CSV."""
         with tempfile.TemporaryDirectory() as folder:
             write_feed(folder, FEED)
-            from_csv = load_network(folder, use_cache=True)
-            from_cache = load_network(folder, use_cache=True)
+            from_csv = load_network(folder, use_cache=True, cache_dir=folder)
+            from_cache = load_network(folder, use_cache=True, cache_dir=folder)
             self.assertEqual(network_to_dict(from_cache), network_to_dict(from_csv))
             self.assertEqual(from_cache.edges, from_csv.edges)
 

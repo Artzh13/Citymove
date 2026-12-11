@@ -136,3 +136,11 @@
 - Декоратори: `@timed`, `@log_call` можна писати з параметром `expected=(…)` — такі винятки логуються як WARNING без traceback, решта як ERROR (у `@log_call` — із traceback). `@memoize` / `@memoize(maxsize=N)` — LRU-кеш (за замовчуванням 256 записів), нехешовані аргументи виконуються без кешу, винятки не кешуються; є `cache_clear()` і `cache_info()`.
 - CLI побудовано на патерні Command: `cli.COMMANDS = [RouteCommand, StatsCommand, DrawCommand, ExportCommand, GuiCommand]`, кожен клас має `name`, `help`, `add_arguments(parser, settings)`, `run(args) -> int`. `args.command` — рядок, `args.handler` — об'єкт команди. Коди завершення: 0 — успіх, 1 — помилка даних (`NetworkError`, `OSError`, `ValueError`), 2 — помилка аргументів.
 - GUI: `python -m src.citymove.ui [--feed ШЛЯХ]` або `python -m src.citymove.cli gui`. `ui.create_window(network, settings)` бере зі `Settings` штраф і параметри ходьби. `NetworkCanvas.set_weekday(0..6)` задає день для анімації та пошуку шляху (рейси фільтруються за `network.calendar`). Знайдені шляхи кешуються `@memoize` за ключем (звідки, куди, час, штраф), поки граф актуальний. Кеш скидається після оновлення графа або виклику `clear_route_cache()`.
+- CLI та GUI виконують операції з мережею через `service.CityMoveService`. `service.CachedRouter` кешує шляхи; `ui.AppState` сповіщає панель про вибір зупинок і знайдений шлях. Анімація отримує активні рейси з `Schedule`, а карта читає індекс `Network.routes_at`.
+- Кеш GTFS-папки зберігається окремо для кожного фіда в `data/cache/`. Кеш іншого фіда, версії або часу пересадки ігнорується. Для строгої валідації джерело читається знову.
+
+## 14. Звіт Демо 2
+
+- `analytics.DayScenario` відбирає рейси за календарем, `ExtraRouteScenario` додає маршрут і рейси до копії. `compare_scenarios` повертає таблицю «метрика × сценарій».
+- `analytics.AccessibilityReport` використовує одну статичну матрицю для ізохрон, теплокарти й охоплення мережі. Звіт порівнює 15, 30 та 45 хв із переходом до 400 м без очікування відправлення. Центр береться з `config.json`.
+- `departure_board_table(stop_id, schedule, start=…, end=…, weekday=…)` використовує індекс `Schedule.departures`. Попередній виклик зі списком рейсів підтримується.
