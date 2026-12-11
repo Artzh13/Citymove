@@ -5,6 +5,7 @@
 ієрархію транспорту (TransportUnit -> Bus, Tram, Trolleybus, Metro),
 агрегат Network, який відповідає за цілісність графа, та ієрархію винятків.
 """
+import copy
 from abc import ABC, abstractmethod
 from bisect import insort
 from collections import deque
@@ -13,8 +14,9 @@ from typing import Iterator
 __all__ = [
     "NetworkError", "StopNotFoundError", "RouteNotFoundError", "DisconnectedNetworkError",
     "ScheduleError", "DuplicateEntityError",
-    "Stop", "TransportUnit", "Bus", "Tram", "Trolleybus", "Metro",
+    "Stop", "TransportUnit", "Bus", "Tram", "Trolleybus", "Metro", "TransportFactory",
     "Route", "Passenger", "Trip", "ServiceCalendar", "Network", "Schedule",
+    "network_to_dict", "network_from_dict",
 ]
 
 # Ребро графа: (to_stop_id, departure_min, travel_min, trip_id)
@@ -204,9 +206,16 @@ class TransportUnit(ABC):
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
+    def __deepcopy__(self, memo: dict) -> 'TransportUnit':
+        """Транспортні одиниці незмінні, тому копіювання повертає той самий екземпляр (Flyweight)."""
+        return self
+
 
 class Bus(TransportUnit):
     """Клас автобуса із захардкодженими характеристиками (швидкість 20.0, місткість 80, тариф 15.0)."""
+    kind = "bus"
+    gtfs_type = "3"
+
     def __init__(self) -> None:
         super().__init__(speed=20.0, capacity=80, fare=15.0)
 
@@ -216,6 +225,9 @@ class Bus(TransportUnit):
 
 class Tram(TransportUnit):
     """Клас трамвая із захардкодженими характеристиками (швидкість 16.0, місткість 150, тариф 8.0)."""
+    kind = "tram"
+    gtfs_type = "0"
+
     def __init__(self) -> None:
         super().__init__(speed=16.0, capacity=150, fare=8.0)
 
@@ -225,6 +237,9 @@ class Tram(TransportUnit):
 
 class Trolleybus(TransportUnit):
     """Клас тролейбуса із захардкодженими характеристиками (швидкість 18.0, місткість 100, тариф 12.0)."""
+    kind = "trolleybus"
+    gtfs_type = "11"
+
     def __init__(self) -> None:
         super().__init__(speed=18.0, capacity=100, fare=12.0)
 
@@ -234,11 +249,46 @@ class Trolleybus(TransportUnit):
 
 class Metro(TransportUnit):
     """Клас метро із захардкодженими характеристиками (швидкість 40.0, місткість 1000, тариф 20.0)."""
+    kind = "metro"
+    gtfs_type = "1"
+
     def __init__(self) -> None:
         super().__init__(speed=40.0, capacity=1000, fare=20.0)
 
     def name(self) -> str:
         return "Метро"
+
+
+class TransportFactory:
+    """Фабрика транспортних одиниць (Factory Method + Flyweight) для уникнення дублікатів."""
+
+    KINDS: dict[str, type[TransportUnit]] = {
+        "bus": Bus,
+        "tram": Tram,
+        "trolleybus": Trolleybus,
+        "metro": Metro,
+    }
+    GTFS: dict[str, str] = {
+        "0": "tram",
+        "1": "metro",
+        "3": "bus",
+        "11": "trolleybus",
+    }
+    _pool: dict[str, TransportUnit] = {}
+
+    @classmethod
+    def get(cls, kind: str) -> TransportUnit:
+        """Повертає спільний незмінний екземпляр транспорту за назвою виду."""
+        if kind not in cls.KINDS:
+            raise ValueError(f"Невідомий вид транспорту: {kind}")
+        if kind not in cls._pool:
+            cls._pool[kind] = cls.KINDS[kind]()
+        return cls._pool[kind]
+
+    @classmethod
+    def from_gtfs(cls, route_type: str) -> TransportUnit:
+        """Повертає транспортний засіб за GTFS-кодом route_type (невідомі -> bus)."""
+        return cls.get(cls.GTFS.get(route_type, "bus"))
 
 
 class Route:
@@ -595,6 +645,11 @@ class Network:
         for from_stop, edges in self.edges.items():
             self.edges[from_stop] = [e for e in edges if e[0] != stop_id and e[3] not in removed_trips]
 
+    def copy(self) -> 'Network':
+        """Повертає незалежну глибоку копію мережі (Prototype) для сценарного аналізу."""
+        return copy.deepcopy(self)
 
-# Розклад використовує типи мережі й рейсу, визначені вище.
+
+# Розклад та серіалізація використовують типи мережі й рейсу, визначені вище.
 from .schedule import Schedule, ServiceCalendar
+from .serialization import network_from_dict, network_to_dict
