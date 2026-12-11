@@ -64,3 +64,23 @@ dx3 звісно ж на heapq
 Даний підхід буде ефективніший про великій кількості запитів.
 Також було виправлено помилку в test core
 Наступному власнику залишається реалізувати Ізохорни.
+
+## Тиждень 7 — роль C — Мельникович І., 2026-12-11
+— Зроблено цього тижня: ізохрони і фільтр рейсів за днем тижня (core.py).
+  active_trips(network, weekday) бере лише рейси, активні в день за network.calendar (ServiceCalendar від B т.6);
+  параметр weekday додано в build_graph, build_travel_time_matrix, find_journey і TransportRouter (за замовчуванням None — як раніше).
+  walking_matrix — векторизований гаверсинус (його не було з т.5); distance_matrix — статична матриця «рейси дня + пішки»,
+  рахується Дейкстрою × N (вона винесена в dijkstra_matrix, all_pairs_dijkstra тепер її обгортка).
+  Ізохрони: LIMITS, reachability, coverage_from, coverage_all, isochrone_stops. Додано 6 тестів (TestIsochronesAndWeekday).
+— Цифри для Києва (пішки ≤ 400 м, 4,5 км/год, ≈4 с на матрицю): за 15 хв досяжно 3,3 % мережі, за 30 хв — 15,1 %, за 45 хв — 38,4 %.
+  Понеділок 37,0 %, неділя 37,2 % за 45 хв: статична матриця бере найкоротший перегін і не враховує очікування, тому
+  менша частота у вихідні на ізохронах майже не видна. Без пішки — 0,2 %: мережа розпадається на шматки.
+— Не зроблено з переліку спринту: TransportGraph з т.5 і пішохідні ребра в часозалежній Дейкстрі з т.6 досі немає,
+  фільтр за днем зроблено параметром weekday у наявних функціях. Пакетний переїзд (Крок 0) команда не робила, тому все в core.py.
+— Відомі проблеми: на main падають 3 тести test_analytics (TestScenarioComparison) — у тестах загубився імпорт
+  compare_service_scenarios і plot_scenario_hourly_comparison після мерджу D т.7. Це зона ролі D.
+— Наступний крок (т.8): бенчмарк за розміром мережі через RadialRingBuilder від B; dijkstra_matrix і floyd_warshall_matrix вже працюють на готовій матриці.
+— Як запустити й перевірити: python -m unittest tests.test_core -v
+  Ізохрони на Києві: python -c "from src.citymove.dataio import load_network; from src.citymove import core; n = load_network('data/gtfs_kyiv.zip'); i, d = core.distance_matrix(n, weekday=0, max_walk_m=400); print(core.coverage_all(d))"
+— Що варто знати новому власнику: для GUI і heatmap беріть distance_matrix(network, weekday, max_walk_m=400) один раз,
+  далі isochrone_stops / рядок dist[stop_to_idx[id]] — це миттєво. coverage_from приймає індекс, а не stop_id.

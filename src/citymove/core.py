@@ -11,9 +11,27 @@ INF: float = 1e18
 Graph = list[list[tuple[float, float, int, int]]]
 
 
-def build_graph(network: domain.Network) -> tuple[dict[str, int], int, Graph]:
+def active_trips(network: domain.Network, weekday: int | None = None) -> list[domain.Trip]:
+    """
+    Рейси, що курсують у день тижня weekday (0 — понеділок, 6 — неділя) за network.calendar.
+    weekday=None — усі рейси без фільтра.
+
+    Винятки:
+        ValueError: якщо weekday не з діапазону 0..6.
+    """
+    if weekday is None:
+        return list(network.trips.values())
+    if weekday not in range(7):
+        raise ValueError("День тижня має бути від 0 (понеділок) до 6 (неділя).")
+    return [trip for trip in network.trips.values()
+            if network.calendar.is_active(trip.service_id, weekday)]
+
+
+def build_graph(network: domain.Network,
+                weekday: int | None = None) -> tuple[dict[str, int], int, Graph]:
     """
     Будує граф пересадок та поїздок на основі рейсів (Trip) з мережі.
+    Якщо задано weekday, у граф потрапляють лише рейси, активні в цей день.
 
     Повертає кортеж (stop_to_idx, M, graph), де:
         stop_to_idx - мапінг ID зупинки -> індекс,
@@ -34,8 +52,9 @@ def build_graph(network: domain.Network) -> tuple[dict[str, int], int, Graph]:
     # Масив суміжності графа (формат описаний у Graph)
     graph: Graph = [[] for _ in range(N)]
 
-    for trip_id, trip in network.trips.items():
-        trip_idx = trip_to_idx[trip_id]
+    # Індекси рейсів лишаються спільними для всіх днів, фільтр лише пропускає ребра
+    for trip in active_trips(network, weekday):
+        trip_idx = trip_to_idx[trip.trip_id]
         # list[tuple[str, int, int]] -> (stop_id, arrival_min, departure_min)
         stop_times = trip.stop_times
 
@@ -86,9 +105,10 @@ State = tuple[int, int]
 
 
 def find_journey(network: domain.Network, start_stop_id: str, end_stop_id: str,
-                 time_0: float, penalty: float = 0) -> Journey:
+                 time_0: float, penalty: float = 0, weekday: int | None = None) -> Journey:
     """
     Дейкстра за розкладом зі штрафом `penalty` хвилин за кожну пересадку між рейсами.
+    weekday обмежує пошук рейсами, що курсують у цей день (None — усі рейси).
 
     Штраф впливає лише на вартість (cost), а можливість сісти на рейс перевіряється
     за фактичним часом перебування на зупинці. Тому після пересадки можна їхати
@@ -102,7 +122,7 @@ def find_journey(network: domain.Network, start_stop_id: str, end_stop_id: str,
     if penalty < 0:
         raise ValueError("Штраф за пересадку не може бути від'ємним.")
 
-    stop_to_idx, M, graph = build_graph(network)
+    stop_to_idx, M, graph = build_graph(network, weekday)
     if start_stop_id not in stop_to_idx or end_stop_id not in stop_to_idx:
         raise domain.StopNotFoundError("Одна з зупинок не знайдена в мережі.")
 
@@ -379,9 +399,11 @@ def build_adjacency_matrix(network: domain.Network,) -> tuple[dict[str, int], np
     return stop_to_idx, matrix
 
 
-def build_travel_time_matrix(network: domain.Network,) -> tuple[dict[str, int], np.ndarray]:
+def build_travel_time_matrix(network: domain.Network,
+                            weekday: int | None = None) -> tuple[dict[str, int], np.ndarray]:
     """
     Будує матрицю мінімальних часів переїзду (N×N) засобами NumPy.
+    Якщо задано weekday, враховуються лише рейси, активні в цей день.
     Елемент matrix[i, j] = мінімальний час у хвилинах між зупинками i та j
     за прямим перегоном хоча б одного рейсу. Якщо прямого перегону немає —
     значення залишається np.inf.
@@ -406,7 +428,7 @@ def build_travel_time_matrix(network: domain.Network,) -> tuple[dict[str, int], 
     # Відстань від вершини до себе = 0 (як у матриці відстаней)
     # np.fill_diagonal — векторна операція, швидше ніж цикл по діагоналі
     np.fill_diagonal(matrix, 0.0)
-    for trip in network.trips.values():
+    for trip in active_trips(network, weekday):
         stop_times = trip.stop_times
         for j in range(len(stop_times) - 1):
             u_id, _, dep = stop_times[j] #u_id - ID поточної зупинки;час прибуття на поточну зупинку — нам не треба, тому "_"
@@ -430,14 +452,17 @@ def build_travel_time_matrix(network: domain.Network,) -> tuple[dict[str, int], 
 class TransportRouter:
     """Клас для роботи з графом та пошуку найкоротшого шляху на основі мережі."""
 
-    def __init__(self, network: domain.Network, transfer_penalty: float = 5.0) -> None:
+    def __init__(self, network: domain.Network, transfer_penalty: float = 5.0,
+                 weekday: int | None = None) -> None:
         self.network = network
         self.transfer_penalty = transfer_penalty
+        self.weekday = weekday
 
     def shortest_path_from(self, start_stop_id: str, end_stop_id: str,
                            time_0: float, penalty: float | None = None) -> float:
         eff_penalty = self.transfer_penalty if penalty is None else penalty
-        return shortest_path_from(self.network, start_stop_id, end_stop_id, time_0, eff_penalty)
+        return find_journey(self.network, start_stop_id, end_stop_id, time_0,
+                            eff_penalty, self.weekday).cost
 
     def degree_centrality(self, normalized: bool = True, directed: bool = False) -> dict[str, float]:
         return degree_centrality(self.network, normalized=normalized, directed=directed)
@@ -633,7 +658,17 @@ def all_pairs_dijkstra(network: domain.Network) -> tuple[dict[str, int], np.ndar
     :return: кортеж (stop_to_idx, dist_matrix) у тому ж форматі, що й floyd_warshall()
     """
     stop_to_idx, base_matrix = build_travel_time_matrix(network)
-    n = len(stop_to_idx)
+    return stop_to_idx, dijkstra_matrix(base_matrix)
+
+
+def dijkstra_matrix(base_matrix: np.ndarray) -> np.ndarray:
+    """
+    Дейкстра з кожної вершини по матриці ваг прямих перегонів (inf — ребра немає).
+
+    :param base_matrix: квадратна матриця (N×N) невід'ємних ваг
+    :return: нова матриця (N×N) найкоротших відстаней
+    """
+    n = len(base_matrix)
     adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
 
     for u in range(n):
@@ -656,7 +691,7 @@ def all_pairs_dijkstra(network: domain.Network) -> tuple[dict[str, int], np.ndar
                     row[v] = cand
                     heapq.heappush(heap, (cand, v))
 
-    return stop_to_idx, dist_matrix
+    return dist_matrix
 
 
 def compare_floyd_warshall_vs_dijkstra(
@@ -696,6 +731,78 @@ def compare_floyd_warshall_vs_dijkstra(
         "max_diff": max_diff,
         "matrices_match": matrices_match,
     }
+
+
+def walking_matrix(stops: list[domain.Stop], max_m: float, speed_kmh: float) -> np.ndarray:
+    """
+    Час пішки (хв) між усіма парами зупинок за формулою гаверсинуса, векторизовано.
+    Пари, далі за max_m метрів, отримують inf.
+
+    :raises ValueError: якщо швидкість не додатна або max_m від'ємна
+    """
+    if speed_kmh <= 0 or max_m < 0:
+        raise ValueError("Швидкість має бути додатною, а max_m — невід'ємною.")
+    lat = np.radians([s.lat for s in stops])
+    lon = np.radians([s.lon for s in stops])
+    h = (np.sin((lat[:, None] - lat[None, :]) / 2) ** 2
+         + np.cos(lat[:, None]) * np.cos(lat[None, :]) * np.sin((lon[:, None] - lon[None, :]) / 2) ** 2)
+    dist = 2 * 6_371_000 * np.arcsin(np.sqrt(h))
+    minutes = dist / (speed_kmh * 1000 / 60)
+    minutes[dist > max_m] = np.inf
+    return minutes
+
+
+def distance_matrix(network: domain.Network, weekday: int | None = None,
+                    max_walk_m: float = 0.0, walk_kmh: float = 4.5) -> tuple[dict[str, int], np.ndarray]:
+    """
+    Статична матриця найкоротших часів (хв) між усіма зупинками: перегони рейсів дня weekday
+    плюс пішохідні переходи до max_walk_m метрів. Очікування транспорту не враховується.
+
+    :return: кортеж (stop_to_idx, dist_matrix) у тому ж форматі, що й floyd_warshall()
+    """
+    stop_to_idx, base = build_travel_time_matrix(network, weekday)
+    if max_walk_m > 0:
+        np.minimum(base, walking_matrix(list(network.stops.values()), max_walk_m, walk_kmh), out=base)
+    return stop_to_idx, dijkstra_matrix(base)
+
+
+# Межі зон досяжності (хв) для GUI, heatmap і звіту
+LIMITS = (15, 30, 45)
+
+
+def reachability(dist: np.ndarray, minutes: float) -> np.ndarray:
+    """Булева маска пар (або зупинок рядка), досяжних не довше ніж за minutes хвилин."""
+    if minutes < 0:
+        raise ValueError("Ліміт часу не може бути від'ємним.")
+    return dist <= minutes
+
+
+def coverage_from(dist: np.ndarray, source: int,
+                  limits: tuple[float, ...] = LIMITS) -> dict[float, float]:
+    """Частка зупинок мережі (разом із самою source), досяжних з індексу source за кожен ліміт."""
+    return {m: float(reachability(dist[source], m).mean()) for m in limits}
+
+
+def coverage_all(dist: np.ndarray, limits: tuple[float, ...] = LIMITS) -> dict[float, float]:
+    """Середня за всіма зупинками частка мережі, досяжна за кожен ліміт."""
+    if dist.size == 0:
+        raise ValueError("Матриця відстаней порожня.")
+    return {m: float(reachability(dist, m).mean()) for m in limits}
+
+
+def isochrone_stops(stop_to_idx: dict[str, int], dist: np.ndarray,
+                    stop_id: str, minutes: float) -> list[str]:
+    """
+    Ізохрона: stop_id усіх зупинок, досяжних із stop_id не довше ніж за minutes хвилин.
+
+    :raises StopNotFoundError: якщо зупинки немає в мережі
+    """
+    if stop_id not in stop_to_idx:
+        raise domain.StopNotFoundError(stop_id)
+    idx_to_stop = list(stop_to_idx)
+    mask = reachability(dist[stop_to_idx[stop_id]], minutes)
+    return [idx_to_stop[j] for j in np.flatnonzero(mask)]
+
 
 if __name__ == "__main__":
     print(format_benchmark_report())
