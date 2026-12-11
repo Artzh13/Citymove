@@ -334,23 +334,24 @@ class TestLogging(LogsEnabledMixin, unittest.TestCase):
             self.assertEqual(os.listdir(tmp), [])
 
     def test_setup_logging_file_and_console_levels(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            log_file = Path(tmp) / "test.log"
-            console = io.StringIO()
-            with contextlib.redirect_stderr(console):
-                setup_logging("DEBUG", log_file)
-                setup_logging("INFO", log_file)  # повторний виклик не дублює обробники
-                logger.debug("debug-повідомлення")
-                logger.info("info-повідомлення")
-                logger.warning("warning-повідомлення")
-            for handler in logger.handlers:
-                handler.flush()
-            text = log_file.read_text(encoding="utf-8")
-            self.assertEqual(len(logger.handlers), 2)
-            self.assertNotIn("debug-повідомлення", text)
-            self.assertEqual(text.count("info-повідомлення"), 1)
-            self.assertIn("warning-повідомлення", console.getvalue())
-            self.assertNotIn("info-повідомлення", console.getvalue())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)  # На Windows файл треба закрити в tearDown перед видаленням.
+        log_file = Path(tmp.name) / "test.log"
+        console = io.StringIO()
+        with contextlib.redirect_stderr(console):
+            setup_logging("DEBUG", log_file)
+            setup_logging("INFO", log_file)  # повторний виклик не дублює обробники
+            logger.debug("debug-повідомлення")
+            logger.info("info-повідомлення")
+            logger.warning("warning-повідомлення")
+        for handler in logger.handlers:
+            handler.flush()
+        text = log_file.read_text(encoding="utf-8")
+        self.assertEqual(len(logger.handlers), 2)
+        self.assertNotIn("debug-повідомлення", text)
+        self.assertEqual(text.count("info-повідомлення"), 1)
+        self.assertIn("warning-повідомлення", console.getvalue())
+        self.assertNotIn("info-повідомлення", console.getvalue())
 
     def test_setup_logging_rejects_unknown_level(self) -> None:
         with self.assertRaises(ValueError):

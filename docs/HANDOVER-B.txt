@@ -63,3 +63,31 @@
 — Як перевірити. `python -m unittest tests.test_dataio` запускає тести парсера, генератора та експорту. Додано 8 тестів, зокрема на зв'язність, помилкову кількість зупинок, повторне завантаження CSV і JSON та відновлення попереднього CSV-експорту після помилки запису.
 
 — Далі. Генератор готовий для бенчмарку ролі C. Ролі B на 8-му тижні лишаються заміри читання фідів, кеш і команда CLI для експорту.
+
+
+## Тиждень 8 — роль B — Дрижирук А., 2026-12-11
+
+— Зроблено цього тижня:
+1) Рефакторинг пакета `src/citymove/dataio/` під архітектуру Спринту 2 (`docs/sprint2_plan.md`) без циклічних імпортів (`readers` <- `feed` <- `validation` <- `gtfs`):
+   - `readers.py`: `read_csv`, `time_to_minutes`, `parse_stop_time`, `parse_stop_times`, потоковий генератор `iter_stop_times` (Iterator) з іменованим кортежем `StopTimeRow` (`NamedTuple`, псевдонім `StopTimeRecord` збережено для сумісності), часові зони `agency.txt` (`load_agency_timezone`, `parse_agency_timezone`, `get_timezone`).
+   - `feed.py`: `GtfsFeed` (Adapter + Context Manager для папки та `.zip` без розпакування) і `open_feed`.
+   - `validation.py`: валідатор на базі класів `Rule` (Strategy + Chain of Responsibility із прапорцем `critical`: `RequiredColumnsRule`, `AgencyTimezoneRule`, `StopsRule`, `TripRoutesRule`, `StopRefsRule`, `StopTimesRule`, ланцюжок `RULES`) та `FeedValidationReport(strict)` із передачею точного `stop_id` у `StopNotFoundError`.
+   - `cache.py`: версіонований кеш (`CACHE_VERSION = 2`, `{"version": CACHE_VERSION, "network": ...}`, підтримка `cache_dir` / `DEFAULT_CACHE_DIR` у `data/cache/`), `is_cache_valid`, `save_network_cache`, `load_network_cache`.
+   - `gtfs.py`: `make_transport` через `TransportFactory.from_gtfs`, `StopTimes` (перейменовано зі старого аліаса `Schedule` для уникнення колізії з `domain.Schedule`), `build_network` переведено на `Network.add_node / add_route / add_trip` замість прямого запису полів, `load_calendar`, `load_network` (прибрано побічний атрибут `network.validation_report`).
+   - `exporters.py` (`Exporter`, `JsonExporter`, `CsvExporter`, `EXPORTERS`, `export_network`), `synthetic.py` (`RadialRingBuilder`) та `__init__.py` (лише реекспорт публічного API і `__all__`).
+2) Заміряно продуктивність та пам'ять на реальному київському фіді (1 492 зупинки, 162 маршрути, 24 393 рейси):
+   - `load_network('data/gtfs_static')`: ≈ 3.64 с, пік пам'яті (`tracemalloc`) — 45.12 МБ;
+   - `load_network('data/gtfs_kyiv.zip')`: ≈ 3.74 с, пік пам'яті (`tracemalloc`) — 45.02 МБ;
+   - завантаження з версіонованого кешу: ≈ 0.30 с (~12× швидше);
+   - потоковий `iter_stop_times('data/gtfs_static/stop_times.txt')` (104 123 рядки): пік пам'яті 51.5 КБ.
+3) Додано підкоманду CLI `export` у `src/citymove/cli.py` (`--fmt json|csv`, `--out <шлях>`, `--feed <шлях>`), обробник `handle_export` зареєстровано в `HANDLERS`.
+4) Впорядковано та доповнено тести: винесено `write_feed` у `tests/factories.py`, прибрано 4 продубльовані тести кешу в `tests/test_dataio.py`, додано тести для `StopTimeRow` і лінивості генератора, `strict=True` з точним `StopNotFoundError.stop_id`, кастомного ланцюжка `Rule`, версіонованого кешу (стара версія, `cache_dir`) та `test_export_command_json_and_csv` у `tests/test_cli.py`.
+
+— Не зроблено з переліку спринту: усі завдання Спринту 2 для ролі B (тижні 5–8) виконано, борги попередніх тижнів закрито.
+
+— Відомі проблеми: немає, усі тести проєкту проходять успішно.
+
+— Як запустити й перевірити:
+Тести парсера та CLI: `python -m unittest tests.test_dataio tests.test_cli -v` (усі тести + e2e: `python run_tests.py --e2e`).
+Експорт через CLI: `python -m src.citymove.cli export --fmt json --out network.json --feed tests/fixtures/mini_gtfs`.
+

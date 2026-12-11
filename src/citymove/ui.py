@@ -527,26 +527,26 @@ class NetworkCanvas(tk.Canvas):
         Створює роутер для поточної мережі та новий кеш знайдених шляхів.
 
         Роутер будує граф один раз; повторні запити з тими самими аргументами
-        (зупинки, час, штраф, день) повертаються з кешу ``@memoize`` без нового пошуку.
+        (зупинки, час, штраф) повертаються з кешу ``@memoize``, поки граф актуальний.
         """
         self._router = None
         self._cached_journey = None
         if self.network is None:
             return
         self._router = TransportRouter(self.network, max_walk_m=self._max_walk_m,
-                                       walk_kmh=self._walk_kmh)
+                                       walk_kmh=self._walk_kmh, weekday=self.weekday)
         router = self._router
 
         @memoize(maxsize=512)
-        def search(origin_id: str, dest_id: str, time_0: float, penalty: float,
-                   weekday: int | None) -> Journey:
-            router.weekday = weekday  # TransportRouter сам перебудує граф під інший день
+        def search(origin_id: str, dest_id: str, time_0: float, penalty: float) -> Journey:
             return router.journey(origin_id, dest_id, time_0, penalty)
 
         self._cached_journey = search
 
     def clear_route_cache(self) -> None:
-        """Очищає кеш знайдених шляхів (наприклад, після ручної зміни мережі)."""
+        """Очищає кеш шляхів і перебудовує граф після ручної зміни мережі."""
+        if self._router is not None:
+            self._router.refresh_graph()
         if self._cached_journey is not None:
             self._cached_journey.cache_clear()
 
@@ -1162,8 +1162,10 @@ class NetworkCanvas(tk.Canvas):
             try:
                 if self._router is None or self._router.network is not self.network:
                     self._reset_router()
-                self.current_journey = self._cached_journey(origin_id, dest_id, float(dep),
-                                                            float(pen), self.weekday)
+                self._router.weekday = self.weekday
+                if self._router.refresh_graph_if_needed():
+                    self._cached_journey.cache_clear()
+                self.current_journey = self._cached_journey(origin_id, dest_id, float(dep), float(pen))
             except (NetworkError, ValueError) as exc:
                 self.route_error = str(exc)
                 logger.warning("Шлях %s -> %s не знайдено: %s", origin_id, dest_id, exc)

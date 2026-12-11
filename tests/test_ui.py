@@ -254,6 +254,17 @@ class TestRouteSelection(TkTestCase):
         canvas.set_network(build_routable_network())
         self.assertEqual(canvas._cached_journey.cache_info()["size"], 0)
 
+    def test_cached_route_updates_after_a_trip_is_added(self) -> None:
+        network = make_walking_transfer_network()
+        canvas = NetworkCanvas(self.root, network=network, max_walk_m=200)
+        self.assertEqual(canvas.find_route("A", "D", 480).arrival, 505)
+
+        network.add_trip(Trip("fast", network.routes["t2"], 491, "daily", [
+            ("C", 491, 491), ("D", 496, 496),
+        ]))
+
+        self.assertEqual(canvas.find_route("A", "D", 480).arrival, 496)
+
     def test_weekday_filters_route_search_and_vehicles(self) -> None:
         """Рейс лише по неділях: у понеділок шляху й транспорту немає, у неділю — є."""
         net = build_routable_network()
