@@ -143,6 +143,21 @@ class TestCliEndToEnd(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertGreater(os.path.getsize(out_path), 0)
 
+    def test_export_command_json_and_csv(self) -> None:
+        """Перевірка CLI-команди export у формати json та csv."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "out.json"
+            csv_out = Path(tmp) / "out_csv"
+            code_json, _, _ = run_cli("export", "--fmt", "json", "--out", str(json_out), "--feed", MINI_FEED)
+            code_csv, _, _ = run_cli("export", "--fmt", "csv", "--out", str(csv_out), "--feed", MINI_FEED)
+            self.assertEqual(code_json, 0)
+            self.assertEqual(code_csv, 0)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["format"], "citymove-network")
+            self.assertTrue((csv_out / "stops.txt").exists())
+
 
 
 

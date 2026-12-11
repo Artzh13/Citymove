@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 
 from ..domain import Network, network_to_dict
-from . import WEEKDAY_COLUMNS
+from .readers import WEEKDAY_COLUMNS
 
 _CSV_PUBLISH_LOCK = Lock()
 
