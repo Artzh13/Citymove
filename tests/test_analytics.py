@@ -37,7 +37,14 @@ from src.citymove.analytics import (
     plot_time_space_diagram,
     plot_travel_time_heatmap,
     travel_times_from_center,
+    compare_service_scenarios,
+    plot_scenario_hourly_comparison,
+    CHARTS,
+    HeadwayHistogramChart,
+    BusiestStopsChart,
 )
+from matplotlib.figure import Figure
+from run_tests import NOTEBOOK, nbconvert_available, run_notebook
 
 
 class TestAnalytics(unittest.TestCase):
@@ -507,6 +514,63 @@ class TestScenarioComparison(unittest.TestCase):
             plot_scenario_hourly_comparison(self.frames, {"unknown"}, {"missing"})
         with self.assertRaises(ValueError):
             plot_scenario_hourly_comparison(NetworkFrames(Network()), {"wd"}, {"we"})
-            
+
+
+class TestChartsRegistryWeek8(unittest.TestCase):
+    """Тиждень 8: реєстр CHARTS, єдиний інтерфейс графіків і автоматичний Run All ноутбука."""
+
+    def setUp(self) -> None:
+        self.net = Network()
+        self.net.add_node(Stop("s1", "Центр", 50.45, 30.52))
+        self.net.add_node(Stop("s2", "Вокзал", 50.44, 30.49))
+        r1 = Route("r1", "1", Bus(), ["s1", "s2"])
+        self.net.add_route(r1)
+        for i, start in enumerate([480, 490, 505]):
+            self.net.add_trip(Trip(f"t{i}", r1, start, "wd", [("s1", start, start), ("s2", start + 15, start + 15)]))
+        self.frames = NetworkFrames(self.net)
+
+    def test_registry_has_all_four_chart_types(self) -> None:
+        """У CHARTS зареєстровано всі 4 типи графіків, і кожен — нащадок BaseChart."""
+        self.assertEqual(set(CHARTS), {"headways", "busiest", "timespace", "heatmap"})
+        for chart_cls in CHARTS.values():
+            self.assertTrue(issubclass(chart_cls, BaseChart))
+
+    def test_each_chart_class_returns_figure_with_units(self) -> None:
+        """Кожен клас графіка повертає Figure, а на осі X підписано одиницю виміру (після коми)."""
+        charts = [
+            CHARTS["headways"]([10, 15, 10]),
+            CHARTS["busiest"](busiest_stops(self.net, top=2)),
+            CHARTS["timespace"](self.frames, "r1"),
+            CHARTS["heatmap"](self.frames, "s1", time_0=480.0),
+        ]
+        for chart in charts:
+            fig = chart.build()
+            self.assertIsInstance(fig, Figure)
+            self.assertIn(",", fig.axes[0].get_xlabel())
+
+    def test_wrappers_keep_old_behaviour(self) -> None:
+        """Старі функції стали обгортками над класами: той самий колір стовпців і порожні дані -> ValueError."""
+        fig = plot_headway_histogram([10, 15])
+        self.assertEqual(fig.axes[0].patches[0].get_facecolor()[:3], matplotlib.colors.to_rgb(PRIMARY_COLOR))
+        with self.assertRaises(ValueError):
+            BusiestStopsChart([]).build()
+        with self.assertRaises(ValueError):
+            HeadwayHistogramChart([]).build()
+
+    def test_run_notebook_skips_without_nbconvert(self) -> None:
+        """Межовий випадок: без nbconvert запуск ноутбука пропускається з повідомленням, а не падає."""
+        with patch("run_tests.shutil.which", return_value=None), patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertTrue(run_notebook())
+        self.assertIn("пропускаю", out.getvalue())
+
+    def test_report_notebook_runs_all_cells(self) -> None:
+        """notebooks/report.ipynb виконується від початку до кінця (Run All) без помилок."""
+        if not nbconvert_available():
+            self.skipTest("nbconvert не встановлено")
+        if not (NOTEBOOK.parent.parent / "data" / "gtfs_static").exists():
+            self.skipTest("немає фіду data/gtfs_static")
+        self.assertTrue(run_notebook())
+
+
 if __name__ == "__main__":
     unittest.main()

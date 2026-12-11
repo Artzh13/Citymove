@@ -96,3 +96,20 @@
 — Як запустити й перевірити: тести — python -m unittest tests.test_analytics -v (усі тести проєкту: python -m unittest discover -s tests -v); звіт — відкрити notebooks/report.ipynb у Jupyter / VS Code та виконати Run All.
 — Що варто знати новому власникові: усі графіки у звіті використовують спільний стиль CITYMOVE_STYLE і кольори SERIES_COLORS через new_axes() та add_legend(). Функція plot_scenario_hourly_comparison очікує непорожній frames.trips і принаймні один рейс у переданих service_ids, інакше піднімає ValueError.
 
+
+## Тиждень 8 — роль D — Мельникович І., 2026-12-11
+
+— Зроблено цього тижня:
+  Поліровка аналітики перед Демонстрацією 2 (пункт «D · Тиждень 8» зі sprint2_plan.md).
+  * Графіки 1 і 2 переведено на шаблонний метод: HeadwayHistogramChart і BusiestStopsChart наслідують BaseChart. Старі функції plot_headway_histogram і plot_busiest_stops лишилися обгортками, тож ноутбук і старі тести не змінилися.
+  * Додано реєстр CHARTS = {"headways", "busiest", "timespace", "heatmap"}: ключ -> клас графіка. Ним користуються експорт PNG і тести; можна підключати й у CLI.
+  * На всіх осях тепер є одиниці виміру: «Час доби, ГГ:ХХ», «Довгота, °», «Широта, °», «Кількість інтервалів, шт», «Кількість з'єднань, шт», «Кількість відправлень, рейсів/год».
+  * run_tests.py --notebook виконує notebooks/report.ipynb через jupyter nbconvert --execute у тимчасову папку (Run All). Якщо nbconvert немає, крок пропускається з повідомленням і не валить прогін.
+  * scripts/export_charts.py зберігає всі графіки у docs/img/ (1_headways, 2_busiest, 3_timespace, 4_heatmap, 5_weekday_vs_weekend) для слайдів.
+  * Виправлено зламаний на main імпорт у tests/test_analytics.py: 3 тести TestScenarioComparison падали з NameError, бо compare_service_scenarios і plot_scenario_hourly_comparison не імпортувалися.
+  * Додано клас TestChartsRegistryWeek8 (5 тестів): у CHARTS є всі 4 типи; кожен клас повертає Figure з одиницею на осі X; обгортки зберігають колір і ValueError на порожніх даних; без nbconvert запуск ноутбука пропускається (межовий); ноутбук виконується повністю (пропускається, якщо немає nbconvert або фіду).
+— Не зроблено з переліку спринту: усі пункти тижня 8 для ролі D виконано.
+— Відомі проблеми: теплокарта (travel_times_from_center) рахує доїзд лише транспортом, без пішохідних пересадок, тому на київському фіді від центральної зупинки досяжно лише кілька зупинок. Щоб це виправити, треба брати рядок матриці core.distance_matrix(..., max_walk_m=800) від C. На ~5000 зупинках вона рахується кілька хвилин, тому краще порахувати її один раз і зберегти.
+— Наступний крок: перед демо перегенерувати PNG командою нижче і вставити їх у слайди; за бажання перевести теплокарту на матрицю відстаней з пішими пересадками.
+— Як запустити й перевірити: тести — python run_tests.py (з ноутбуком — python run_tests.py --notebook); PNG — python -m scripts.export_charts.
+— Що варто знати новому власникові: новий графік = клас-нащадок BaseChart (_validate, _prepare_data, _draw) + рядок у CHARTS. Підпис осі пишемо у форматі «Величина, одиниця» — тест перевіряє кому на осі X. Ноутбук через nbconvert виконується ядром python3 із jupyter (у мене це anaconda), а не з .venv, тож у тому середовищі мають бути pandas і matplotlib.
