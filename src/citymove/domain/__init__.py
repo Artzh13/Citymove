@@ -385,16 +385,18 @@ class Trip:
         route (Route): Об'єкт маршруту, за яким здійснюється рейс.
         start_time (int): Загальний час відправлення.
         service_id (str): Ідентифікатор днів курсування (будні/вихідні).
+        direction_id (int): Напрямок рейсу за GTFS (0 або 1).
         stop_times (list[tuple[str, int, int]]): Розклад руху у форматі (stop_id, arrival_min, departure_min).
     """
 
     def __init__(self, trip_id: str, route: Route, start_time: int, service_id: str,
-                 stop_times: list[StopTime]) -> None:
+                 stop_times: list[StopTime], direction_id: int = 0) -> None:
         self._trip_id = trip_id
         self._route = route
         self.start_time = start_time
         self._service_id = service_id
         self._stop_times = stop_times
+        self._direction_id = direction_id
 
     @property
     def trip_id(self) -> str:
@@ -415,6 +417,11 @@ class Trip:
     def stop_times(self) -> list[StopTime]:
         """Повертає розклад руху рейсу зупинками у хвилинах."""
         return self._stop_times
+
+    @property
+    def direction_id(self) -> int:
+        """Повертає напрямок рейсу, для старих даних за замовчуванням 0."""
+        return getattr(self, "_direction_id", 0)
 
     @property
     def start_time(self) -> int:

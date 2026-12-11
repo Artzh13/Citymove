@@ -52,3 +52,14 @@
 — Наступний крок: тиждень 7 — dataio/synthetic.py (RadialRingBuilder, Builder) і експорт (Exporter, JsonExporter, CsvExporter, EXPORTERS); CsvExporter пише й calendar.txt. Перед цим бажано закрити борги тижня 5 (Rule-валідатор, build_network через add_*).
 — Як запустити й перевірити: тести — python -m unittest tests.test_dataio -v (усі — python run_tests.py --e2e); мережа з zip — python -c "from src.citymove.dataio import load_network; n = load_network('data/gtfs_kyiv.zip'); print(n, n.calendar)"; CLI — python -m src.citymove.cli stats --feed data/gtfs_kyiv.zip.
 — Що варто знати новому власникові: zip читається тільки всередині with GtfsFeed(...) — поза ним has/open кидають ScheduleError. Для неіснуючого шляху load_network і GtfsFeed кидають ScheduleError, а validate_feed за контрактом повертає звіт з переліком відсутніх файлів (на це дивиться тест CLI test_stats_missing_feed). Тексти повідомлень валідатора не змінювалися.
+## Тиждень 7 — роль B — Жидик Артем, 2026-12-11
+
+— Зроблено. `RadialRingBuilder` створює мережу з центром, променями й кільцями. Рейси йдуть в обидва боки із заданим інтервалом. Якщо кількість зупинок не ділиться порівну між променями, залишок додається до перших променів. Перевірено зв'язні мережі на 100, 1 000 і 5 000 зупинок.
+
+— Експорт. `CsvExporter` створює папку GTFS із календарем і часовою зоною. Її можна знову прочитати через `load_network`. `JsonExporter` використовує формат від ролі A. Обидва формати зберігають напрямок рейсу, а старі дані без `direction_id` отримують напрямок `0`.
+
+— Як використати. Імпортуй `RadialRingBuilder` і `export_network` із `src.citymove.dataio`. Побудуй мережу через `RadialRingBuilder().stops(100).build()`. Для `csv` передай шлях до папки, для `json` — шлях до файла.
+
+— Як перевірити. `python -m unittest tests.test_dataio` запускає тести парсера, генератора та експорту. Додано 8 тестів, зокрема на зв'язність, помилкову кількість зупинок, повторне завантаження CSV і JSON та відновлення попереднього CSV-експорту після помилки запису.
+
+— Далі. Генератор готовий для бенчмарку ролі C. Ролі B на 8-му тижні лишаються заміри читання фідів, кеш і команда CLI для експорту.
