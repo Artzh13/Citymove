@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .domain import (
+from ..domain import (
     Bus, Metro, Network, Route, ScheduleError, ServiceCalendar, Stop, Tram, TransportUnit, Trip,
     Trolleybus, StopNotFoundError, RouteNotFoundError,
 )
@@ -238,7 +238,8 @@ def load_trips(trip_rows: list[dict[str, str]], routes: dict[str, Route],
         trip_id = row['trip_id']
         schedule = stop_times[trip_id]
         start_time = schedule[0][2]
-        trips[trip_id] = Trip(trip_id, route, start_time, row['service_id'], schedule)
+        direction_id = int((row.get('direction_id') or '').strip() == '1')
+        trips[trip_id] = Trip(trip_id, route, start_time, row['service_id'], schedule, direction_id)
 
     return trips
 
@@ -814,3 +815,8 @@ def group_stop_times(records: Iterable[StopTimeRecord]) -> dict[str, Schedule]:
         stop_times[trip_id] = fix_midnight(schedule)
 
     return stop_times
+
+
+# Експорт використовує назви колонок календаря, визначені вище.
+from .exporters import EXPORTERS, CsvExporter, Exporter, JsonExporter, export_network
+from .synthetic import RadialRingBuilder

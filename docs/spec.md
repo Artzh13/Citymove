@@ -22,6 +22,7 @@
 - `start_time` (int) — загальний час відправлення (у хвилинах від опівночі).
 - `service_id` (str) — ідентифікатор днів курсування (будні/вихідні) для фільтрації розкладу.
 - `stop_times` (list[tuple[str, int, int]]) — детальний розклад руху зупинками. Формат кортежу: `(stop_id, arrival_min, departure_min)`. Усі часові мітки зберігаються у хвилинах.
+- `direction_id` (int) — напрямок рейсу, `0` або `1`. У фідах і JSON без цього поля використовується `0`.
 
 **Пасажир (Passenger)**
 - `passenger_id` (str) — ідентифікатор пасажира.
@@ -98,3 +99,9 @@
 - `walking_matrix(stops, max_m, speed_kmh)` — час пішки (хв) за гаверсинусом, `inf` далі за `max_m`.
 - `distance_matrix(network, weekday=None, max_walk_m=0, walk_kmh=4.5)` → `(stop_to_idx, dist)` — статична матриця найкоротших часів (рейси дня + пішки, Дейкстра × N). Очікування транспорту не враховує.
 - `LIMITS = (15, 30, 45)`; `reachability(dist, minutes)` — булева маска; `coverage_from(dist, source_idx, limits)` і `coverage_all(dist, limits)` → `{ліміт: частка}` (сама зупинка теж рахується); `isochrone_stops(stop_to_idx, dist, stop_id, minutes)` → список `stop_id`. Від'ємний ліміт — `ValueError`, невідома зупинка — `StopNotFoundError`.
+
+## 9. Синтетична мережа й експорт (Спринт 2, тиждень 7)
+
+- `RadialRingBuilder().stops(n).spokes(s).ring_routes(r).headway(minutes).build()` створює зв'язну мережу з рівно `n` зупинками разом із центром, `s` променями й `r` кільцями. На кожному маршруті рейси йдуть у двох напрямках. Несумісні розміри або недодатний інтервал викликають `ValueError`.
+- `export_network(network, fmt, path)` вибирає експортер із `EXPORTERS`. Для `csv` шлях вказує на папку GTFS, яку читає `load_network`. Час після опівночі записується з годинами від 24, наприклад `24:30:00`. Для `json` шлях вказує на файл UTF-8, а дані відновлює `network_from_dict`. Невідомий формат викликає `ValueError`.
+- Генератор і експортери доступні через `src.citymove.dataio` та свої модулі `dataio.synthetic` і `dataio.exporters`.

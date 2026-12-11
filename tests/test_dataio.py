@@ -1,17 +1,23 @@
 import os
 import inspect
+import json
+import math
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from src.citymove.dataio import (
     DEFAULT_CACHE_FILENAME, fix_midnight, get_timezone, is_cache_valid,
     load_agency_timezone, load_network, time_to_minutes, validate_feed,
     iter_stop_times, load_stop_times, GtfsFeed, load_calendar,
+    EXPORTERS, CsvExporter, JsonExporter, RadialRingBuilder, export_network,
 )
+from src.citymove.core import network_diameter
 from src.citymove.domain import (
-    RouteNotFoundError, ScheduleError, StopNotFoundError, Tram,
+    RouteNotFoundError, ScheduleError, StopNotFoundError, Tram, Trip,
+    network_from_dict, network_to_dict,
 )
 
 FEED = {
@@ -518,6 +524,106 @@ class TestGtfsFeed(unittest.TestCase):
         services = [row['service_id'] for row in feed.rows('trips.txt')]
         self.assertEqual(sum(calendar.is_active(s, 0) for s in services), 13711)
         self.assertEqual(sum(calendar.is_active(s, 6) for s in services), 10682)
+
+
+class TestRadialRingBuilder(unittest.TestCase):
+    def test_exact_stop_count_and_connectivity(self):
+        network = RadialRingBuilder().stops(100).headway(60).build()
+        self.assertEqual(len(network.stops), 100)
+        self.assertEqual(len(network.routes), 10)
+        self.assertIn("C", network)
+        self.assertTrue(math.isfinite(network_diameter(network)))
+
+    def test_ring_trips_run_both_directions_at_configured_intervals(self):
+        network = RadialRingBuilder().stops(14).spokes(4).ring_routes(2).headway(30).build()
+        self.assertEqual(len(network.routes), 6)
+        self.assertEqual(set(network.routes), {"spoke0", "spoke1", "spoke2", "spoke3", "ring1", "ring3"})
+        outward = network.trips["ring1_0_360"]
+        inward = network.trips["ring1_1_360"]
+        forward_stops = [stop_id for stop_id, _, _ in outward.stop_times]
+        self.assertEqual(forward_stops[0], forward_stops[-1])
+        self.assertEqual([stop_id for stop_id, _, _ in inward.stop_times], forward_stops[::-1])
+        self.assertEqual((outward.direction_id, inward.direction_id), (0, 1))
+        self.assertEqual(network.trips["ring1_1_390"].start_time - inward.start_time, 30)
+
+    def test_invalid_geometry_or_headway(self):
+        for builder in (RadialRingBuilder().stops(3), RadialRingBuilder().spokes(0),
+                        RadialRingBuilder().ring_routes(4), RadialRingBuilder().headway(0)):
+            with self.subTest(builder=builder), self.assertRaises(ValueError):
+                builder.build()
+
+
+class TestNetworkExport(unittest.TestCase):
+    def setUp(self):
+        self.network = RadialRingBuilder().headway(120).build()
+        self.network.timezone = "Europe/Kyiv"
+        self.network.stops["C"].name = 'Центр, "Майдан"'
+        self.network.calendar.days["night"] = {5, 6}
+        route = self.network.routes["spoke0"]
+        self.network.add_trip(Trip("night", route, 1470, "night", [
+            (route.stops[1], 1470, 1470), ("C", 1480, 1480),
+        ], direction_id=1))
+
+    def test_csv_roundtrip_through_gtfs_loader(self):
+        with tempfile.TemporaryDirectory() as folder:
+            feed = Path(folder) / "export"
+            export_network(self.network, "csv", feed)
+            self.assertIn("24:30:00", (feed / "stop_times.txt").read_text(encoding="utf-8"))
+            restored = load_network(feed, strict_validation=True)
+
+        self.assertEqual(network_to_dict(restored), network_to_dict(self.network))
+        self.assertEqual(restored.edges, self.network.edges)
+
+    def test_json_roundtrip_through_domain_contract(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "network.json"
+            export_network(self.network, "json", output)
+            content = output.read_text(encoding="utf-8")
+
+        self.assertIn("Майдан", content)
+        restored = network_from_dict(json.loads(content))
+        self.assertEqual(network_to_dict(restored), network_to_dict(self.network))
+        self.assertEqual(restored.edges, self.network.edges)
+
+    def test_failed_csv_overwrite_restores_previous_feed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            feed = Path(folder) / "export"
+            export_network(self.network, "csv", feed)
+            original = {table.name: table.read_bytes() for table in feed.iterdir()}
+            changed = RadialRingBuilder().stops(14).spokes(4).ring_routes(1).headway(60).build()
+            changed.calendar.days["extra"] = {6}
+            replace_file = Path.replace
+            attempts = 0
+
+            def fail_after_first_table(source, target):
+                nonlocal attempts
+                if Path(target).parent == feed:
+                    attempts += 1
+                    if attempts == 2:
+                        raise PermissionError("Файл зайнятий")
+                return replace_file(source, target)
+
+            with patch.object(Path, "replace", fail_after_first_table):
+                with self.assertRaises(PermissionError):
+                    export_network(changed, "csv", feed)
+
+            self.assertEqual({table.name: table.read_bytes() for table in feed.iterdir()}, original)
+            self.assertEqual(network_to_dict(load_network(feed)), network_to_dict(self.network))
+
+    def test_exporter_registry_and_unknown_format(self):
+        self.assertIsInstance(EXPORTERS["csv"], CsvExporter)
+        self.assertIsInstance(EXPORTERS["json"], JsonExporter)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                export_network(self.network, "xml", folder)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_legacy_json_without_direction(self):
+        payload = network_to_dict(self.network)
+        for trip in payload["trips"]:
+            trip.pop("direction_id")
+        restored = network_from_dict(payload)
+        self.assertEqual(restored.trips["night"].direction_id, 0)
 
 
 if __name__ == '__main__':

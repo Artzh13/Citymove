@@ -40,6 +40,7 @@ def network_to_dict(net: Network) -> dict[str, Any]:
                 "id": t.trip_id,
                 "route": t.route.route_id,
                 "service": t.service_id,
+                "direction_id": t.direction_id,
                 "stop_times": [list(st) for st in t.stop_times],
             }
             for t in net.trips.values()
@@ -77,6 +78,6 @@ def network_from_dict(data: dict[str, Any]) -> Network:
         route = net.routes.get(t["route"])
         if route is None:
             raise ScheduleError(f"Маршрут '{t['route']}' для рейсу '{t['id']}' не знайдено.")
-        net.add_trip(Trip(t["id"], route, start_time, t["service"], times))
+        net.add_trip(Trip(t["id"], route, start_time, t["service"], times, t.get("direction_id", 0)))
 
     return net
